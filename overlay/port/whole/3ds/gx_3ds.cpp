@@ -2789,6 +2789,7 @@ int gStageCount;
 const float kFraction[8] = {1.0f, 0.875f, 0.75f, 0.625f, 0.5f, 0.375f, 0.25f, 0.125f};
 
 __attribute__((noinline)) void clearCopy(const uint32_t* bp);
+void copyFilterWritten(uint32_t reg, uint32_t value);  // (issue 8)
 
 void konstColor(u32 sel, float out[3])
 {
@@ -4170,6 +4171,9 @@ void bpWritten(uint32_t reg, uint32_t value)
     if (reg == 0x52 && (value & (1u << 11)) && !(value & (1u << 14)) && gLastBp) {
         clearCopy(gLastBp);  // (a display copy's clear: the next picture's)
     }
+    if (reg == 0x53 || reg == 0x54) {
+        copyFilterWritten(reg, value);  // (issue 8) the game's brightness
+    }
     if (reg >= 0xE0 && reg <= 0xE7) {
         const int n = (int) (reg - 0xE0) / 2;
         const bool konst = value & 0x800000;
@@ -5106,6 +5110,114 @@ void clearCopy(const uint32_t* bp)
     gClears++;
 }
 
+// (issue 8) The game's brightness (its Options > Brightness, game/main_sub.cpp Bg_brightness_set): the display copy's
+// vertical filter, seven coefficients of 6 bits (BP 0x53: 0-3, 0x54: 4-6) that sum to 64 at the default; the GameCube's
+// copy multiplies the picture by their sum / 64 (the option's 34..114: 0.53x..1.78x). The 3DS's display transfer has
+// no filter, so the option did nothing: a quad over the whole target at the picture's end instead, the blender
+// multiplying what is there - darker by c (ZERO, SRC_COLOR), brighter by 1 + c (DST_COLOR, ONE); the alpha kept.
+// RE4_3DS_BRIGHTNESS=0: not drawn (as before).
+bool gBrightOn = true;
+u32 gVfSum[2] = {0 + 0 + 21 + 22, 21 + 0 + 0};  // GXSetCopyFilter's own coefficients (vf off): 64
+u32 gBrightPasses, gBrightLogged = 64;
+
+void copyFilterWritten(uint32_t reg, uint32_t value)
+{
+    const u32 n = reg == 0x53 ? 4 : 3;
+    u32 s = 0;
+    for (u32 i = 0; i < n; i++) {
+        s += (value >> (6 * i)) & 0x3F;
+    }
+    gVfSum[reg - 0x53] = s;
+}
+
+void brightnessPass()
+{
+    const u32 sum = gVfSum[0] + gVfSum[1];
+    if (!gBrightOn || !gInFrame || sum == 0 || sum == 64) {  // (0: no filter written - as the default)
+        return;
+    }
+    if (sum != gBrightLogged) {
+        gBrightLogged = sum;
+        re4_log("3ds: brightness: the game's copy filter sums to %u (x%.2f), drawn as a pass at the picture's end", sum,
+                (double) sum / 64.0);
+    }
+    uint16_t* unused;
+    float* v = (float*) stage(4 * 12, 0, &unused);  // (may split the frame: before any state is set)
+    if (!v) {
+        return;
+    }
+    static const float kQuad[12] = {-1.0f, -1.0f, 0.0f, 1.0f, -1.0f, 0.0f, -1.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f};
+    memcpy(v, kQuad, sizeof(kQuad));
+    C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+    gScissorKey[0] = ~0u;
+    C3D_AttrInfo* ai = C3D_GetAttrInfo();
+    AttrInfo_Init(ai);
+    AttrInfo_AddLoader(ai, 0, GPU_FLOAT, 3);
+    int matrixAttr = -1;
+    for (int r = 1; r <= 6; r++) {
+        const int id = AttrInfo_AddFixed(ai, r);
+        matrixAttr = r == 2 ? id : matrixAttr;
+    }
+    gAttrKey = 0xFFFFFFFF;
+    memset(gFixedKnown, 0, sizeof(gFixedKnown));
+    C3D_FixedAttribSet(matrixAttr, (float) kClearRow, 0.0f, 0.0f, 0.0f);
+    C3D_BufInfo* bi = C3D_GetBufInfo();
+    BufInfo_Init(bi);
+    BufInfo_Add(bi, v, 12, 1, 0x0);
+    gBufKnown = false;
+    C3D_FVec* rows = C3D_FVUnifWritePtr(GPU_VERTEX_SHADER, gLocRows + kClearRow, 3);
+    C3D_FVec* proj = C3D_FVUnifWritePtr(GPU_VERTEX_SHADER, gLocProj, 4);
+    for (int i = 0; i < 4; i++) {
+        C3D_FVec* row[2] = {i < 3 ? &rows[i] : nullptr, &proj[i]};
+        for (C3D_FVec* e : row) {
+            if (e) {
+                e->x = i == 0 ? 1.0f : 0.0f;
+                e->y = i == 1 ? 1.0f : 0.0f;
+                e->z = i == 2 ? 1.0f : 0.0f;
+                e->w = i == 3 ? 1.0f : 0.0f;
+            }
+        }
+    }
+    gRowsMin = gRowsMin < kClearRow ? gRowsMin : kClearRow;
+    gRowsMax = kRows - 1;
+    gProjDirty = true;
+    setSwitch(kLit, false);
+    setSwitch(kTexDiv, false);
+    setSwitch(kTex1, false);
+    setSwitch(kTex2, false);
+    const bool up = sum > 64;
+    const float c = up ? fminf((float) (sum - 64) / 64.0f, 1.0f) : (float) sum / 64.0f;
+    const u32 k = (u32) lroundf(c * 255.0f);
+    gTevGivenMask = 0;
+    for (int i = 0; i < 6; i++) {
+        C3D_TexEnv* env = C3D_GetTexEnv(i);
+        C3D_TexEnvInit(env);
+        if (i == 0) {
+            C3D_TexEnvSrc(env, C3D_Both, GPU_CONSTANT, GPU_CONSTANT, GPU_CONSTANT);
+            C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+            C3D_TexEnvColor(env, k | k << 8 | k << 16 | 0xFFu << 24);
+        }
+    }
+    C3D_TexEnvBufUpdate(C3D_Both, 0);
+    gTevDirty = true;
+    C3D_AlphaTest(false, GPU_ALWAYS, 0);
+    if (up) {
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_DST_COLOR, GPU_ONE, GPU_ZERO, GPU_ONE);
+    } else {
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ZERO, GPU_SRC_COLOR, GPU_ZERO, GPU_ONE);
+    }
+    C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+    gZMode = gCMode0 = 0xFFFFFFFF;
+    C3D_CullFace(GPU_CULL_NONE);
+    gCull = 0xFFFFFFFF;
+    if (gFogOn) {
+        C3D_FogGasMode(GPU_NO_FOG, GPU_PLAIN_DENSITY, false);
+        gFogOn = false;
+    }
+    C3D_DrawArrays(GPU_TRIANGLE_STRIP, 0, 4);
+    gBrightPasses++;
+}
+
 // A kept draw's vertices (where in its block) and indices from the block's copy in VRAM, the copy made
 // first where there is room (VRAM, the queue, the DMAs of this picture)
 // The block of a kept draw (by its indices; nullptr: none)
@@ -6008,6 +6120,7 @@ void frame(uint32_t xfb, uint32_t width, uint32_t height)
     }
     const u64 from = svcGetSystemTick();
     flushBatch();
+    brightnessPass();  // (issue 8) the game's brightness, the GameCube's display copy filter
     if (gPipe) {
         pipeEnd();
     } else {
@@ -6238,6 +6351,9 @@ extern "C" int re4_3ds_gx_init(void)
     }
     if (const char* fill = getenv("RE4_3DS_FILL")) {  // (2026-11-19; the settings screen sets it at the gameplay)
         gFill = atoi(fill) < 0 || atoi(fill) > 2 ? 0 : atoi(fill);
+    }
+    if (const char* bright = getenv("RE4_3DS_BRIGHTNESS")) {  // (issue 8) the game's brightness pass
+        gBrightOn = *bright != '0';
     }
     if (const char* water = getenv("RE4_3DS_WATER")) {  // (the water's copy)
         gWaterOn = *water != '0';

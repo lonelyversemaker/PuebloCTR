@@ -1,0 +1,55 @@
+# Esp04_Trans (a sheet's grid of quads over the screen): the grid in one GXBegin instead of a GXBegin a quad - a
+# draw of the renderer a quad before (16 a picture in the fight of recording 16, each flushed on its own: an
+# orthographic projection). RE4_ESP04_ONE=0: as before. The same vertices; a function at the end of the file.
+diff -ruN a/src/game/esp04.cpp b/src/game/esp04.cpp
+--- a/src/game/esp04.cpp	2026-12-06 00:34:13.637775034 +0900
++++ b/src/game/esp04.cpp	2026-12-06 00:34:15.793445358 +0900
+@@ -154,7 +154,7 @@
+         PushEsp(esp);
+     }
+ }
+-
++static int re4Esp04One(int nx, int ny);  /* port (patch 0396): the end of the file */
+ // EspTransTbl[0x04]: ortho projection, then draws the quad grid (542 / sx + 2 columns and / or
+ // 448 / sy + 2 rows when repeating, starting one tile off screen) with the whole texture per tile.
+ void Esp04_Trans(cEsp04* esp)
+@@ -223,10 +223,10 @@
+         ny = 1;
+         y = (s16)esp->m_Pos.y;
+     }
+-    for (j = 0; j < ny; j++) {
++    { const int re4One = re4Esp04One(nx, ny); if (re4One) { GXBegin(0x80, 0, (u16) (4 * nx * ny)); } for (j = 0; j < ny; j++) {  /* port (patch 0396): one GXBegin for the grid */
+         xx = x;
+         for (i = 0; i < nx; i++) {
+-            GXBegin(0x80, 0, 4);
++            if (!re4One) { GXBegin(0x80, 0, 4); }
+             GXPosition3s16(xx, y, z);
+             GXTexCoord2f32(u, u);
+             GXPosition3s16(xx + sx, y, z);
+@@ -238,7 +238,7 @@
+             xx += sx;
+         }
+         y += sy;
+-    }
++    } }
+ }
+ 
+ // Repeat flags, jitter ranges, alpha delay and rate from the record; tile sizes are clamped to
+@@ -263,3 +263,17 @@
+     }
+     return 1;
+ }
++
++/* port (patch 0396, 2026-12-06): Esp04_Trans's grid of quads in one GXBegin (the same vertices in the same order; a
++   GXBegin a quad was a draw of the renderer a quad). RE4_ESP04_ONE=0: as before; a grid of more than 256 quads or of
++   none - as before too. */
++#include <stdlib.h>
++static int re4Esp04One(int nx, int ny)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char* e = getenv("RE4_ESP04_ONE");
++        on = e ? atoi(e) : 1;
++    }
++    return on && nx > 0 && ny > 0 && nx <= 256 && ny <= 256 && nx * ny <= 256;
++}

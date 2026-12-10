@@ -137,7 +137,9 @@ extern "C" void re4_cutscene_sound_install(void)
         gTau = atof(tau) > 1.0 ? atof(tau) : gTau;
     }
     if (const char* least = getenv("RE4_EVT_SNDMIN")) {
-        gMin = atof(least) > 0.2 ? atof(least) : gMin;
+        // (stage310 v3) at most 1: the clamp below takes gMin first, so a value over kMax ran the stretch at it
+        // (40: past the input the stretch holds)
+        gMin = atof(least) > 0.2 && atof(least) <= 1.0 ? atof(least) : gMin;
     }
     if (const char* anchor = getenv("RE4_EVT_SNDANCHOR")) {  // (stage194)
         gAnchor = *anchor != '0';

@@ -90,7 +90,7 @@ void* re4_3ds_job_tls;     // the jobs' worker (profile_3ds.cpp: the sampler's t
 
 namespace {
 
-enum Kind : u32 { kBytes, kBp, kCp, kXf, kCall, kOwner, kHint, kFn, kWrap, kQuads };
+enum Kind : u32 { kBytes, kBp, kCp, kXf, kCall, kOwner, kHint, kFn, kWrap, kQuads, kLines };
 
 const u32 kRingBytes = 1u << 20;
 const u32 kMask = kRingBytes - 1;
@@ -154,6 +154,28 @@ LightEvent gJobWork;
 volatile int gJobSleeping;
 Thread gJobThread;
 volatile int gJobQuit;  // (R1b) the end: the worker returns at its next wait
+
+// (stage325) A joinable thread ended and freed: its kernel handle taken before `wake` (libctru's join returns at the
+// thread's own 'finished' flag, before its last steps and svcExitThread; once it is finished threadGetHandle gives
+// ~0), the Thread freed only once the kernel's thread has ended - no time limit, as the log writer (main_3ds.cpp
+// re4_3ds_log_quit): the app's memory freed under a live thread is the very failure (v2, Codex: a timeout's result
+// 0x09401BFE passes R_SUCCEEDED - only 0 is the end). A bad handle: the Thread kept (not freed).
+// Returns 1 joined, 0 not, -1 no thread.
+template <class Wake>
+int reapThread(Thread& t, Wake wake)
+{
+    if (!t) {
+        return -1;
+    }
+    const Handle h = threadGetHandle(t);
+    wake();
+    if (svcWaitSynchronization(h, U64_MAX) != 0) {
+        return 0;
+    }
+    threadFree(t);
+    t = nullptr;
+    return 1;
+}
 // (2026-11-25, RE4_SKIN_GXIDLE) 1: this thread takes skinning jobs while the ring is empty; 0: not while the worker runs
 // (a job it starts stays its own until it is done - at the picture's end, in the frame's way); 0 by default
 int gSkinGxIdle = 0;
@@ -416,6 +438,21 @@ void apply(u32 kind, const u32* p, u32 bytes)
             re4gx::feed(b, k);
         }
         break;
+    case kLines:  // (patch 0395)
+        if (re4gx::directIdle()) {
+            re4gx::directLines(p);
+        } else {
+            const u32 n = 1 + 8 * p[0];
+            static u8 b[1 + 4 * (1 + 8 * 1024)];
+            u32 k = 0;
+            b[k++] = 0x05;
+            for (u32 i = 0; i < n && k + 4 <= sizeof(b); i++) {
+                const u32 w = p[i];
+                b[k++] = (u8) (w >> 24), b[k++] = (u8) (w >> 16), b[k++] = (u8) (w >> 8), b[k++] = (u8) w;
+            }
+            re4gx::feed(b, k);
+        }
+        break;
     }
 }
 
@@ -568,7 +605,8 @@ void gxMain(void*)
     re4_3ds_log_fpscr("GX thread");
     gInitOk = re4_3ds_gx_init();
     LightEvent_Signal(&gStarted);
-    if (!gInitOk) {
+    if (!gInitOk) {  // (stage325 v2) not ended before the game has its kernel handle (re4_3ds_gx_thread_init reaps it)
+        LightEvent_Wait(&gUnpark);
         return;
     }
     re4_skin_finish_fn = skinFinish;  // patch 0325
@@ -722,13 +760,14 @@ int re4_gxq_start(void)
     LightEvent_Init(&gUnpark, RESET_ONESHOT);
     s32 priority = 0x30;
     svcGetThreadPriority(&priority, CUR_THREAD_HANDLE);
-    gThread = threadCreate(gxMain, nullptr, 256u << 10, priority - 1, 2, true);
+    // (stage325) joinable: re4_gxq_quit joins and frees it (a detached thread frees its own Thread at its end)
+    gThread = threadCreate(gxMain, nullptr, 256u << 10, priority - 1, 2, false);
     if (gThread) {  // (stage 41) the jobs' worker
         const char* jc = getenv("RE4_3DS_JOBCORE");
         const int core = jc ? atoi(jc) : 3;
         LightEvent_Init(&gJobWork, RESET_ONESHOT);
         if (core > 0) {
-            gJobThread = threadCreate(jobMain, nullptr, 64u << 10, priority - 1, core, true);
+            gJobThread = threadCreate(jobMain, nullptr, 64u << 10, priority - 1, core, false);  // (stage325) joinable
         }
         re4_log("3ds: the skinning jobs' worker (RE4_3DS_JOBCORE %d): %s", core,
                 gJobThread ? "on" : core > 0 ? "no thread there" : "off");
@@ -745,7 +784,12 @@ int re4_gxq_start(void)
         return re4_3ds_gx_init();
     }
     LightEvent_Wait(&gStarted);
-    if (!gInitOk) {
+    if (!gInitOk) {  // (stage325) the GX thread has returned: it and the worker are joined and freed
+        reapThread(gJobThread, [] {
+            __atomic_store_n(&gJobQuit, 1, __ATOMIC_SEQ_CST);
+            LightEvent_Signal(&gJobWork);
+        });
+        reapThread(gThread, [] { LightEvent_Signal(&gUnpark); });  // (v2: gxMain waits for it, see there)
         return 0;
     }
     if (const char* behind = getenv("RE4_3DS_GXBEHIND")) {
@@ -920,6 +964,16 @@ void re4_gxq_quads(const uint32_t* words)
     publish();
 }
 
+// (patch 0395) GX lines (re4_gx_put_lines): work for the GX thread at once
+void re4_gxq_lines(const uint32_t* words)
+{
+    const u32 bytes = 4 * (1 + 8 * words[0]);
+    u32* p = record(kLines, bytes);
+    memcpy(p + 1, words, bytes);
+    written(4 + bytes);
+    publish();
+}
+
 void re4_gxq_fn(void (*fn)(uint32_t, uint32_t), uint32_t a, uint32_t b)
 {
     u32* p = record(kFn, 12);
@@ -992,23 +1046,16 @@ void re4_gxq_quit(int fini)
 {
     const u64 t0 = svcGetSystemTick();
     int job = -1, gx = -1;
-    if (gJobThread) {
+    job = reapThread(gJobThread, [] {  // (stage325) the kernel's thread ended before its Thread is freed
         __atomic_store_n(&gJobQuit, 1, __ATOMIC_SEQ_CST);
         LightEvent_Signal(&gJobWork);
-        job = R_SUCCEEDED(threadJoin(gJobThread, 1000000000ull)) ? 1 : 0;
-        if (job) {
-            threadFree(gJobThread);
-            gJobThread = nullptr;
-        }
-    }
+    });
     if (re4_gxq_on && gThread && !onGxThread()) {
-        gGxQuit = fini ? 2 : 1;
-        LightEvent_Signal(&gUnpark);
-        LightEvent_Wait(&gParked);
-        gx = R_SUCCEEDED(threadJoin(gThread, 1000000000ull)) ? 1 : 0;
-        if (gx) {
-            threadFree(gThread);
-            gThread = nullptr;
+        gx = reapThread(gThread, [fini] {  // (v2) no wait for its last gParked: the kernel's end is the wait
+            __atomic_store_n(&gGxQuit, fini ? 2 : 1, __ATOMIC_SEQ_CST);
+            LightEvent_Signal(&gUnpark);
+        });
+        if (gx == 1) {
             re4_gxq_on = 0;
         }
     }

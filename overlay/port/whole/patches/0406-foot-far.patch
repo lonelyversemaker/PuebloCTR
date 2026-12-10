@@ -1,0 +1,23 @@
+# Port patch 0406 (2026-12-07): the foot shadow of a model RE4_3DS_FOOTFAR mm or farther along the view axis
+# (default 7000; 0: as before) is not drawn - re4_foot_far in runtime/potato.cpp; never while an event runs.
+# A picture cut (a small spot under far models). No line numbers move.
+--- a/src/game/foot_shadow.cpp	2026-12-07 18:06:50.124257011 +0900
++++ b/src/game/foot_shadow.cpp	2026-12-07 18:06:50.312992253 +0900
+@@ -13,7 +13,7 @@
+ #include "math_sub.h"
+ #include "foot_shadow.h"
+ 
+-extern "C" int re4_potato_no_shadows(void); /* port: runtime/potato.cpp (patch 0219) */
++extern "C" int re4_potato_no_shadows(void); /* port: runtime/potato.cpp (patch 0219) */ extern "C" int re4_foot_far(float x, float y, float z); /* port: runtime/potato.cpp (patch 0406) */
+ 
+ /* port: a run of foot shadow quads with nothing else drawn between them (DrawFootShadow's loop over the parts):
+    the first sets the GX state as drawShadowParts always did, the next ones only their colour and texture */
+@@ -144,7 +144,7 @@
+         return;
+     }
+     /* port (patch 0219): no foot shadows with "Shadows and light effects" off (Potato mode) */
+-    if (re4_potato_no_shadows()) {
++    if (re4_potato_no_shadows() || ((void*) pMod != (void*) pPL && (void*) pMod != (void*) pSUB && re4_foot_far(pMod->pos.x, pMod->pos.y, pMod->pos.z))) {  /* port (patch 0406): a far model's foot shadow, not Leon's or Ashley's */
+         return;
+     }
+     if (pMod->Shd_color == 0xFF) {

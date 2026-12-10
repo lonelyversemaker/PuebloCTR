@@ -30,6 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>  // (stage257) mkdir of the shots' folder
 
 #include "re4_gx_direct.h"
 #include "re4_runtime.h"
@@ -217,6 +218,17 @@ bool gLines = true;     // RE4_3DS_LINES=0: GX lines left out (before stage 6.2)
 // were each a GPU draw: 20 ms of the GX thread in r11b); RE4_3DS_LINEJOIN=0: each line draw on its own as before
 bool gLineJoin = true;
 u32 gLineDraws, gLineJoined;  // per log window: line draws, those joined to the line draw before
+// (2026-12-05) drawLines: the solve of objectOffset once a draw with one position matrix, not twice a segment (600
+// segments of Filter06's dust: 1.0-1.1 ms of the GX thread); RE4_3DS_LINEHOIST: 0 as before, 2 both and compared
+int gLineHoist = 1;
+u32 gLineHoistDiffer;
+// (2026-12-05) the dust's line record laid out by the renderer (linesQuick below): RE4_3DS_LINEQUICK 0 off, 2 the
+// check - drawLines draws, the quick layout's vertices beside (gLineQuickBuf) and the largest distance kept
+int gLineQuick = 1;
+u32 gLineQuickDraws, gLineQuickChecked, gLineQuickOdd, gLineQuickMade = ~0u, gLineQuickSegments;
+float gLineQuickWorst;
+u8 gLineQuickBuf[1024 * 64];
+void lineQuickCompare(const u8* out, u32 made, u32 segments, u32 stride, float half);
 u32 gCull = 0xFFFFFFFF; // the GX cull mode (BP 0x00 bits 14-15) as last set on the GPU
 int gFogMode = 2;       // RE4_3DS_FOG: 0 no fog, 1 the fog table on -z/w, 2 GX's depth with the w-buffer (setFog)
 // The GPU draws a frame while the CPU still builds it (RE4_3DS_OVERLAP=0: not): every gKickEvery
@@ -263,6 +275,69 @@ volatile u32 gCur, gRun;                // the current picture's queue; the one 
 volatile u32 gPresentAt[2];             // a queue's entries done with which its picture is shown (0: nothing to show)
 volatile u32 gShown;                    // pictures shown by queueDone()
 u32 gShownVblank;                       // (stage193) the top screen's VBlank count at the last swap (0: none yet)
+#ifndef RE4_3DS_RELEASE
+// (stage257) RE4_3DS_SHOTS: one picture copied by a display transfer of its own, written as a BMP by gShotThread
+const u32 kShotBytes = 240 * 400 * 3;   // the top screen's buffer: RGB8 (B, G, R in memory), 400 columns of 240
+u8* gShotBuf;                           // linear, kShotBytes (allocated by the GX thread at the first shot)
+volatile u32 gShotWant;                 // the frame asked for (0: none): taken at the GX thread's next pipeEnd
+volatile u32 gShotFrame;                // the frame of the copy in flight
+volatile u32 gShotAt;                   // the copy's queue entry (as gPresentAt)
+gxCmdQueue_s* volatile gShotQ;          // the copy's queue (nullptr: none in flight)
+volatile int gShotBusy;                 // asked, until written (or skipped)
+volatile int gShotQuit;                 // re4_3ds_shot_stop(): the writer ends
+LightEvent gShotDone;
+Thread gShotThread;
+
+void put32(u8* p, u32 v)
+{
+    p[0] = (u8) v;
+    p[1] = (u8) (v >> 8);
+    p[2] = (u8) (v >> 16);
+    p[3] = (u8) (v >> 24);
+}
+
+void shotWriter(void*)
+{
+    static u8 row[400 * 3];  // 1200 bytes: a BMP row needs no padding
+    for (;;) {
+        LightEvent_Wait(&gShotDone);
+        if (__atomic_load_n(&gShotQuit, __ATOMIC_SEQ_CST)) {
+            break;
+        }
+        const u32 frame = gShotFrame;
+        GSPGPU_InvalidateDataCache(gShotBuf, kShotBytes);
+        mkdir("sdmc:/3ds/pueblo/shots", 0777);
+        char path[64];
+        snprintf(path, sizeof(path), "sdmc:/3ds/pueblo/shots/shot-%05u.bmp", (unsigned) frame);
+        FILE* f = fopen(path, "wb");
+        bool ok = f != nullptr;
+        if (f) {
+            static char fbuf[32 * 1024];  // the SD takes few big writes far better than 1200-byte ones
+            setvbuf(f, fbuf, _IOFBF, sizeof(fbuf));
+            u8 h[54] = {'B', 'M'};
+            put32(h + 2, 54 + kShotBytes);
+            put32(h + 10, 54);
+            put32(h + 14, 40);
+            put32(h + 18, 400);
+            put32(h + 22, 240);  // bottom-up rows
+            h[26] = 1;
+            h[28] = 24;
+            put32(h + 34, kShotBytes);
+            ok = fwrite(h, 1, sizeof(h), f) == sizeof(h);
+            // BMP row r (from the bottom) = y 239 - r; the screen's column x holds y from the bottom: (x * 240 + r)
+            for (u32 r = 0; ok && r < 240; r++) {
+                for (u32 x = 0; x < 400; x++) {
+                    memcpy(row + x * 3, gShotBuf + (x * 240 + r) * 3, 3);
+                }
+                ok = fwrite(row, 1, sizeof(row), f) == sizeof(row);
+            }
+            ok = (fclose(f) == 0) && ok;
+        }
+        re4_log("3ds: shot of frame %u -> %s%s (RE4_3DS_SHOTS)", (unsigned) frame, path, ok ? "" : ": FAILED");
+        __atomic_store_n(&gShotBusy, 0, __ATOMIC_SEQ_CST);
+    }
+}
+#endif
 u32* gCmdBufs[2];                       // citro3d's command buffer and a second one, kCmdBufBytes each
 u32 gCmdWords;
 u8* gStageBufs[2];
@@ -287,11 +362,85 @@ struct Block {
     float lo[3] = {}, hi[3] = {};  // the box of a static draw's positions (boxed: made, at its first draw)
     bool boxed = false;
     int rowsTop = -1;  // the largest position matrix index of its vertices (rowsFit; -1: not known)
+    u32 qtmGen = 0;    // (stage341 v2) the number of its copy in the QTM memory (the checks)
 };
 std::unordered_map<const void*, Block> gBlocks;          // by the block
 std::unordered_map<const void*, const void*> gBlockOf;  // a block's indices -> the block
 u32 gVramFrom = 1, gVramBytes, gDmas;
-const u32 kVramKept = 3072u << 10;
+u32 kVramKept = 3072u << 10;  // (stage341) 2 MB with the QTM memory on
+// (stage341) New 3DS's QTM memory (VA 0x1E800000 -> PA 0x1F000000; osConvertVirtToPhys): the cache's blocks VRAM
+// has no room for (RE4_3DS_QTM). Not mapped for the CPU: written by GX_TextureCopy only; its first 2 MB used - the
+// pool kQtmPool, a 4 KB check after it
+bool gQtm;
+const u32 kQtmBase = 0x1E800000u, kQtmPool = 2044u << 10, kQtmCheck = 4096;
+std::map<u32, u32> gQtmFree;  // offset -> bytes
+u32 gQtmBytes, gQtmBlocks, gQtmCopies, gQtmFull, gQtmDropped;  // in use; per log window: copies, refusals; after HOME
+// (stage341 v2) The pool checked as it is used (RE4_3DS_QTMCHECK, 1 by default): at each picture's begin kQtmChunk of
+// one block's copy read back by the GPU (in the picture's GX queue) into a linear buffer of that queue, compared with
+// the block when that queue is next used (it is done by then). A difference: something else writes the QTM memory -
+// it is off for the rest of the run, the VRAM split as without it
+std::map<u32, const void*> gQtmUsed;  // pool offset -> the block (the checks go through them in turn)
+u32 gQtmGen;                          // the number of a block's copy in the pool (Block::qtmGen)
+bool gQtmCheckOn;
+const u32 kQtmChunk = 16u << 10;
+u8* gQtmScratch[2];  // per GX queue (gCur)
+u8* gQtmExpect[2];   // (v4) the block's bytes as the check was queued (the block may go before the compare)
+struct QtmCheck {
+    u32 at, bytes, cmp;  // pool offset, bytes read back, bytes compared (0: none pending)
+} gQtmPend[2];
+u32 gQtmNext, gQtmNextIn, gQtmNextGen;  // the next check: its block's pool offset, the bytes of that copy checked, its number
+u32 gQtmCheckedBytes;  // per log window
+bool gQtmHomeOk = true;  // (v5) the last HOME / sleep: the GPU drained before it (else the pool off at the return)
+void qtmCheckDone();
+void qtmCheck();
+bool inQtm(const void* p)
+{
+    const u32 a = (u32) (uintptr_t) p;
+    return a >= kQtmBase && a < kQtmBase + (4096u << 10);
+}
+u32 qtmRound(u32 bytes)
+{
+    return (bytes + 127) & ~127u;
+}
+u32 qtmLine(u32 n)  // a line width (bytes) dividing n, n a multiple of 16: a copy's lines with no gap
+{
+    u32 w = 4096;
+    while (n % w) {
+        w >>= 1;
+    }
+    return w;
+}
+u8* qtmAlloc(u32 bytes)
+{
+    bytes = qtmRound(bytes);
+    for (auto it = gQtmFree.begin(); it != gQtmFree.end(); ++it) {
+        if (it->second >= bytes) {
+            const u32 off = it->first, size = it->second;
+            gQtmFree.erase(it);
+            if (size > bytes) {
+                gQtmFree[off + bytes] = size - bytes;
+            }
+            return (u8*) (uintptr_t) (kQtmBase + off);
+        }
+    }
+    return nullptr;
+}
+void qtmFree(void* p, u32 bytes)
+{
+    auto it = gQtmFree.emplace((u32) (uintptr_t) p - kQtmBase, qtmRound(bytes)).first;
+    auto next = std::next(it);
+    if (next != gQtmFree.end() && it->first + it->second == next->first) {
+        it->second += next->second;
+        gQtmFree.erase(next);
+    }
+    if (it != gQtmFree.begin()) {
+        auto prev = std::prev(it);
+        if (prev->first + prev->second == it->first) {
+            prev->second += it->second;
+            gQtmFree.erase(it);
+        }
+    }
+}
 const u32 kDmasPerPicture = 48;
 bool gKeptMove = true;
 std::vector<void*> gRoomsCopied;  // rooms of moved blocks copied to VRAM: freed at the next frame's begin
@@ -521,7 +670,114 @@ u32 gTexGone;
 // saw the picture spoiled on the console with GPU_LINEAR, its ETC1 with mipmaps works with NEAREST (13-mkw-3ds.md);
 // the default since r100-3ds-mipnear1.log (GPU 40.6 -> 34.6 ms a picture), 0: GPU_LINEAR as before
 u32 gMipNearFrom = 1;
-const u32 kVramTex = 3072u << 10, kVramSpare = 256u << 10, kTexDmas = 32, kVramStale = 30;
+u32 kVramTex = 3072u << 10;  // (stage341) 4 MB with the QTM memory on
+const u32 kVramSpare = 256u << 10, kTexDmas = 32, kVramStale = 30;
+// One copy by the GPU in a GX queue of its own (before citro3d binds its queue), waited for at most 1 s (v3: the
+// timeout in ticks, as libctru's gxCmdQueueWait takes it; not done - the queue left as it is: stopping and clearing a
+// running queue panics in libctru - and the caller never frees the buffers)
+bool qtmCopyNow(const void* src, void* dst, u32 bytes)
+{
+    static gxCmdEntry_s entries[2];
+    static gxCmdQueue_s q;
+    q.entries = entries;
+    q.maxEntries = 2;
+    q.numEntries = q.curEntry = q.lastEntry = 0;
+    q.callback = nullptr;
+    q.user = nullptr;
+    GX_BindQueue(&q);
+    const u32 w = qtmLine(bytes);
+    GX_TextureCopy((u32*) src, GX_BUFFER_DIM(w >> 4, 0), (u32*) dst, GX_BUFFER_DIM(w >> 4, 0), bytes,
+                   GX_TRANSFER_RAW_COPY(1));
+    gxCmdQueueRun(&q);
+    const u64 from = svcGetSystemTick();  // (v5: polled - no wait on GSP's events, which could go silent)
+    while (!gxCmdQueueWait(&q, 0)) {
+        if (svcGetSystemTick() - from > SYSCLOCK_ARM11) {
+            return false;
+        }
+        svcSleepThread(100000);
+    }
+    gxCmdQueueStop(&q);
+    gxCmdQueueClear(&q);
+    GX_BindQueue(nullptr);
+    return true;
+}
+// At the start (RE4_3DS_QTM, 1 by default; 0 off): a pattern written at both ends of the pool and read back; then on.
+// False (v4): a probe copy not done - the GPU stuck, the renderer not to start (citro3d's first frame would wait for
+// the probe's queue for ever)
+bool qtmStart()
+{
+    const char* on = getenv("RE4_3DS_QTM");
+    const char* overlap = getenv("RE4_3DS_OVERLAP");  // (v4: HOME sends the open picture only with it)
+    bool isNew = false;
+    APT_CheckNew3DS(&isNew);
+    if ((on && *on == '0') || !isNew || (overlap && *overlap == '0')) {
+        re4_log("3ds: QTM memory (RE4_3DS_QTM): off%s", on && *on == '0' ? ""
+                                                       : !isNew           ? " (not a New 3DS)"
+                                                                          : " (RE4_3DS_OVERLAP=0)");
+        return true;
+    }
+    u32* a = (u32*) linearAlloc(kQtmCheck);
+    u32* b = (u32*) linearAlloc(kQtmCheck);
+    const char* why = !a || !b ? "no linear memory for the check" : nullptr;
+    bool stuck = false;
+    const u32 at[2] = {0, kQtmPool};
+    for (int i = 0; i < 2 && !why; i++) {
+        for (u32 k = 0; k < kQtmCheck / 4; k++) {
+            a[k] = (k * 2654435761u) ^ (0x51A7C0DEu + i);
+            b[k] = 0;
+        }
+        GSPGPU_FlushDataCache(a, kQtmCheck);
+        GSPGPU_FlushDataCache(b, kQtmCheck);
+        u8* q = (u8*) (uintptr_t) (kQtmBase + at[i]);
+        if (!qtmCopyNow(a, q, kQtmCheck) || !qtmCopyNow(q, b, kQtmCheck)) {
+            why = "a copy not done in 1 s";
+            a = b = nullptr;  // (v3: the GPU may still write them - never freed)
+            stuck = true;
+            break;
+        }
+        GSPGPU_InvalidateDataCache(b, kQtmCheck);
+        if (memcmp(a, b, kQtmCheck)) {
+            why = "read back wrong";
+        }
+    }
+    if (b) {
+        linearFree(b);
+    }
+    if (a) {
+        linearFree(a);
+    }
+    if (why) {
+        re4_log("3ds: QTM memory (RE4_3DS_QTM): off - %s%s", why, stuck ? "; the GPU stuck: the renderer not started" : "");
+        return !stuck;
+    }
+    const char* check = getenv("RE4_3DS_QTMCHECK");  // (v2)
+    gQtmCheckOn = !(check && *check == '0');
+    for (int i = 0; i < 2 && gQtmCheckOn; i++) {
+        gQtmScratch[i] = (u8*) linearAlloc(kQtmChunk);
+        gQtmExpect[i] = (u8*) malloc(kQtmChunk);
+        if (!gQtmScratch[i] || !gQtmExpect[i]) {  // (the pool not used unchecked)
+            for (int k = 0; k <= i; k++) {
+                if (gQtmScratch[k]) {
+                    linearFree(gQtmScratch[k]);
+                }
+                free(gQtmExpect[k]);
+                gQtmScratch[k] = gQtmExpect[k] = nullptr;
+            }
+            gQtmCheckOn = false;
+            re4_log("3ds: QTM memory (RE4_3DS_QTM): off - no memory for its check");
+            return true;
+        }
+        GSPGPU_FlushDataCache(gQtmScratch[i], kQtmChunk);  // (no dirty line of it written back over the GPU's copy)
+    }
+    gQtm = true;
+    gQtmFree[0] = kQtmPool;
+    kVramKept = 2048u << 10;
+    kVramTex = 4096u << 10;
+    re4_log("3ds: QTM memory (RE4_3DS_QTM): on - %u KB for the cache's blocks VRAM has no room for; VRAM: blocks %u "
+            "KB, textures up to %u KB; checked as used: %s", kQtmPool >> 10, kVramKept >> 10, kVramTex >> 10,
+            gQtmCheckOn ? "yes" : "no (RE4_3DS_QTMCHECK=0)");
+    return true;
+}
 u32 gTexEvicted;  // VRAM copies taken back, per log window
 u32 gTexEvictFrom = 1;
 u32 gTexMadeBy[16], gTexMadeKb[16];  // textures made by GX format (all along)
@@ -1919,6 +2175,14 @@ void queueDone(gxCmdQueue_s* q)
     if (!i && gC3dQueueDone) {
         gC3dQueueDone(q);
     }
+#ifndef RE4_3DS_RELEASE
+    // (stage257) the shot's copy is done: to the writer (it is queued before the picture's transfer to the screen,
+    // so it is seen at the latest in the call that shows the picture - before the queue can be reused)
+    if (__atomic_load_n(&gShotQ, __ATOMIC_ACQUIRE) == q && q->lastEntry >= gShotAt) {
+        __atomic_store_n(&gShotQ, (gxCmdQueue_s*) nullptr, __ATOMIC_SEQ_CST);
+        LightEvent_Signal(&gShotDone);
+    }
+#endif
     const u32 at = gPresentAt[i];
     if (at && q->lastEntry >= at) {
         gfxScreenSwapBuffers(GFX_TOP, false);
@@ -2112,6 +2376,7 @@ float asFloat(u32 v)
 // (5.5) The last perspective projection's p4, p5 (orthoDepth); RE4_3DS_ORTHODEPTH=0: off
 float gPerspP4, gPerspP5;
 bool gOrthoDepthOn = true;
+bool gOrthoCpu = true;  // (stage 228) RE4_3DS_ORTHOCPU: orthoDepth reads the linear copy, not a VRAM copy in flight
 
 void uploadProjection(const u32* xfReg)
 {
@@ -2581,6 +2846,25 @@ void pipeEnd()
             gGlowCopyRows += (u32) (r1 - r0 + 1);
         }
     }
+#ifndef RE4_3DS_RELEASE
+    if (const u32 want = __atomic_exchange_n(&gShotWant, 0u, __ATOMIC_SEQ_CST)) {  // (stage257) the picture into the
+        if (!gShotBuf) {                                                          // shot's buffer first, then the screen
+            gShotBuf = (u8*) linearAlloc(kShotBytes);  // (here: libctru's linear heap has no lock, the GX thread uses it)
+            if (!gShotBuf) {
+                re4_log("3ds: shot of frame %u: no linear memory for it (RE4_3DS_SHOTS)", (unsigned) want);
+            }
+        }
+        if (gShotBuf && gQueue->numEntries + 2 <= gQueue->maxEntries) {
+            gShotFrame = want;
+            gShotAt = gQueue->numEntries + 1u;
+            __atomic_store_n(&gShotQ, gQueue, __ATOMIC_SEQ_CST);
+            GX_DisplayTransfer((u32*) fb.colorBuf, dim, (u32*) gShotBuf, dim, kDisplayTransfer);
+        } else {
+            re4_log("3ds: shot of frame %u skipped (no buffer, or the GX queue full) (RE4_3DS_SHOTS)", (unsigned) want);
+            __atomic_store_n(&gShotBusy, 0, __ATOMIC_SEQ_CST);
+        }
+    }
+#endif
     gPresentAt[gCur] = gQueue->numEntries + 1u;  // (before the entry is there: queueDone() compares the entries done)
     GX_DisplayTransfer((u32*) fb.colorBuf, dim, (u32*) out, dim, kDisplayTransfer);
     pump();
@@ -2628,11 +2912,17 @@ void frameBegin()
         re4_gx_head_back(p);
     }
     gHeadLater.clear();
+    qtmCheckDone();  // (stage341 v3)
     for (void* p : gDropped) {
         void* room = p;
         auto b = gBlocks.find(p);
         if (b != gBlocks.end()) {
-            if (b->second.vram) {
+            if (b->second.vram && inQtm(b->second.vram)) {  // (stage341)
+                qtmFree(b->second.vram, (b->second.bytes + 15) & ~15u);
+                gQtmUsed.erase((u32) (uintptr_t) b->second.vram - kQtmBase);
+                gQtmBytes -= qtmRound((b->second.bytes + 15) & ~15u);
+                gQtmBlocks--;
+            } else if (b->second.vram) {
                 vramFree(b->second.vram);
                 gVramBytes -= b->second.bytes;
             }
@@ -2649,6 +2939,7 @@ void frameBegin()
     }
     gRoomsCopied.clear();
     gDropped.clear();
+    qtmCheck();  // (stage341 v2)
     for (void* p : gTexLinearLater) {
         linearFree(p);
     }
@@ -2789,6 +3080,7 @@ int gStageCount;
 const float kFraction[8] = {1.0f, 0.875f, 0.75f, 0.625f, 0.5f, 0.375f, 0.25f, 0.125f};
 
 __attribute__((noinline)) void clearCopy(const uint32_t* bp);
+void copyFilterWritten(uint32_t reg, uint32_t value);  // (PR #9) the game's brightness
 
 void konstColor(u32 sel, float out[3])
 {
@@ -4170,6 +4462,9 @@ void bpWritten(uint32_t reg, uint32_t value)
     if (reg == 0x52 && (value & (1u << 11)) && !(value & (1u << 14)) && gLastBp) {
         clearCopy(gLastBp);  // (a display copy's clear: the next picture's)
     }
+    if (reg == 0x53 || reg == 0x54) {
+        copyFilterWritten(reg, value);  // (PR #9) the game's brightness
+    }
     if (reg >= 0xE0 && reg <= 0xE7) {
         const int n = (int) (reg - 0xE0) / 2;
         const bool konst = value & 0x800000;
@@ -4265,13 +4560,19 @@ void uploadLight(int slot, int n, int mode, const uint32_t* xfMem)
     gStats.rowVectors += 4;
 }
 
+// (stage 227) weak: the game's decoder (gx_decode.cpp) defines them; the stand gx_replay_3ds links no decoder
+extern "C" {
+__attribute__((weak)) int re4_gx_kept_one;
+__attribute__((weak)) uint8_t re4_gx_kept_rgba[4];
+}
+
 // The colour channel 0 as XF has it (0x100E colour, 0x1010 alpha): the material (the vertex's COLOR0,
 // bit 0, or the register 0x100C) times the light clamped to 0..1; the light: the ambient (the
 // vertex, bit 6, or the register 0x100A) plus the lights (setLights), or 1 unlit (bit 1 clear). The
 // shader: material = colour * matv + matc, light = colour * ambv + ambc, the colour 0..255 (the
 // vertex's, else a fixed 255). The lights light the colour, not the alpha (lit in r100 only without
 // lights: its ambient is kept).
-void setChannel(const uint32_t* xfReg, bool vertexColor)
+void setChannel(const uint32_t* xfReg, bool vertexColor, const u8* one = nullptr)  // (stage 227: `one`)
 {
     const u32 cc = xfReg[0x0E], ac = xfReg[0x10];
     const u32 mat = xfReg[0x0C], amb = xfReg[0x0A];
@@ -4297,7 +4598,9 @@ void setChannel(const uint32_t* xfReg, bool vertexColor)
         memcpy(gColor, u, sizeof(u));
         gColorKnown = true;
     }
-    if (!vertexColor) {
+    if (!vertexColor && one) {  // (stage 227) a kept list's one colour, as its vertices held it
+        setFixed(gColorAttr, (float) one[0], (float) one[1], (float) one[2], (float) one[3]);
+    } else if (!vertexColor) {
         setFixed(gColorAttr, 255.0f, 255.0f, 255.0f, 255.0f);
     }
 }
@@ -5106,6 +5409,116 @@ void clearCopy(const uint32_t* bp)
     gClears++;
 }
 
+// (PR #9 by KClough, issue 8) The game's brightness (its Options > Brightness, game/main_sub.cpp Bg_brightness_set): the display copy's
+// vertical filter, seven coefficients of 6 bits (BP 0x53: 0-3, 0x54: 4-6) that sum to 64 at the default; the GameCube's
+// copy multiplies the picture by their sum / 64 (the option's 34..114: 0.53x..1.78x). The 3DS's display transfer has
+// no filter, so the option did nothing: a quad over the whole target at the picture's end instead, the blender
+// multiplying what is there - darker by c (ZERO, SRC_COLOR), brighter by 1 + c (DST_COLOR, ONE); the alpha kept.
+// RE4_3DS_BRIGHTNESS=0: not drawn (as before).
+bool gBrightOn = true;
+u32 gVfSum[2] = {0 + 0 + 21 + 22, 21 + 0 + 0};  // GXSetCopyFilter's own coefficients (vf off): 64
+u32 gBrightPasses, gBrightLogged = 64;
+
+void copyFilterWritten(uint32_t reg, uint32_t value)
+{
+    const u32 n = reg == 0x53 ? 4 : 3;
+    u32 s = 0;
+    for (u32 i = 0; i < n; i++) {
+        s += (value >> (6 * i)) & 0x3F;
+    }
+    gVfSum[reg - 0x53] = s;
+}
+
+void brightnessPass()
+{
+    const u32 sum = gVfSum[0] + gVfSum[1];
+    if (!gBrightOn || !gInFrame || sum == 64 || gGpuTest == 1) {  // (v2: 0 taps - black, as GX; not in the 1-pixel GPU test)
+        return;
+    }
+    if (sum != gBrightLogged) {
+        gBrightLogged = sum;
+        re4_log("3ds: brightness: the game's copy filter sums to %u (x%.2f), drawn as a pass at the picture's end", sum,
+                (double) sum / 64.0);
+    }
+    uint16_t* unused;
+    float* v = (float*) stage(4 * 12, 0, &unused);  // (may split the frame: before any state is set)
+    if (!v) {
+        return;
+    }
+    static const float kQuad[12] = {-1.0f, -1.0f, 0.0f, 1.0f, -1.0f, 0.0f, -1.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f};
+    memcpy(v, kQuad, sizeof(kQuad));
+    C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+    gScissorKey[0] = ~0u;
+    C3D_AttrInfo* ai = C3D_GetAttrInfo();
+    AttrInfo_Init(ai);
+    AttrInfo_AddLoader(ai, 0, GPU_FLOAT, 3);
+    int matrixAttr = -1;
+    for (int r = 1; r <= 6; r++) {
+        const int id = AttrInfo_AddFixed(ai, r);
+        matrixAttr = r == 2 ? id : matrixAttr;
+    }
+    gAttrKey = 0xFFFFFFFF;
+    memset(gFixedKnown, 0, sizeof(gFixedKnown));
+    C3D_FixedAttribSet(matrixAttr, (float) kClearRow, 0.0f, 0.0f, 0.0f);
+    C3D_BufInfo* bi = C3D_GetBufInfo();
+    BufInfo_Init(bi);
+    BufInfo_Add(bi, v, 12, 1, 0x0);
+    gBufKnown = false;
+    C3D_FVec* rows = C3D_FVUnifWritePtr(GPU_VERTEX_SHADER, gLocRows + kClearRow, 3);
+    C3D_FVec* proj = C3D_FVUnifWritePtr(GPU_VERTEX_SHADER, gLocProj, 4);
+    for (int i = 0; i < 4; i++) {
+        C3D_FVec* row[2] = {i < 3 ? &rows[i] : nullptr, &proj[i]};
+        for (C3D_FVec* e : row) {
+            if (e) {
+                e->x = i == 0 ? 1.0f : 0.0f;
+                e->y = i == 1 ? 1.0f : 0.0f;
+                e->z = i == 2 ? 1.0f : 0.0f;
+                e->w = i == 3 ? 1.0f : 0.0f;
+            }
+        }
+    }
+    gRowsMin = gRowsMin < kClearRow ? gRowsMin : kClearRow;
+    gRowsMax = kRows - 1;
+    gProjDirty = true;
+    setSwitch(kLit, false);
+    setSwitch(kTexDiv, false);
+    setSwitch(kTex1, false);
+    setSwitch(kTex2, false);
+    const bool up = sum > 64;
+    const float c = up ? fminf((float) (sum - 64) / 64.0f, 1.0f) : (float) sum / 64.0f;
+    const u32 k = (u32) lroundf(c * 255.0f);
+    gTevGivenMask = 0;
+    for (int i = 0; i < 6; i++) {
+        C3D_TexEnv* env = C3D_GetTexEnv(i);
+        C3D_TexEnvInit(env);
+        if (i == 0) {
+            C3D_TexEnvSrc(env, C3D_Both, GPU_CONSTANT, GPU_CONSTANT, GPU_CONSTANT);
+            C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+            C3D_TexEnvColor(env, k | k << 8 | k << 16 | 0xFFu << 24);
+        }
+    }
+    C3D_TexEnvBufUpdate(C3D_Both, 0);
+    gTevDirty = true;
+    C3D_AlphaTest(false, GPU_ALWAYS, 0);
+    if (up) {
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_DST_COLOR, GPU_ONE, GPU_ZERO, GPU_ONE);
+    } else {
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ZERO, GPU_SRC_COLOR, GPU_ZERO, GPU_ONE);
+    }
+    C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+    gZMode = gCMode0 = 0xFFFFFFFF;
+    C3D_CullFace(GPU_CULL_NONE);
+    gCull = 0xFFFFFFFF;
+    if (gFogOn) {
+        C3D_FogGasMode(GPU_NO_FOG, GPU_PLAIN_DENSITY, false);
+        gFogOn = false;
+    }
+    C3D_DrawArrays(GPU_TRIANGLE_STRIP, 0, 4);
+    gBrightPasses++;
+}
+
+
+
 // A kept draw's vertices (where in its block) and indices from the block's copy in VRAM, the copy made
 // first where there is room (VRAM, the queue, the DMAs of this picture)
 // The block of a kept draw (by its indices; nullptr: none)
@@ -5216,6 +5629,143 @@ void* kept(void* room)
     return v;
 }
 
+// (stage341) A block's copy in the QTM memory (VRAM short); the GX queue's room and the picture's DMAs checked by
+// the caller
+bool toQtm(Block& b)
+{
+    static u32 fullIn = ~0u;
+    if (!gQtm || !gOverlap || fullIn == gFrameNo) {  // (v3: RE4_3DS_OVERLAP=0 - HOME does not send the open picture)
+        return false;
+    }
+    const u32 n = (b.bytes + 15) & ~15u;
+    u8* p = qtmAlloc(n);
+    if (!p) {
+        gQtmFull++;
+        fullIn = gFrameNo;
+        return false;
+    }
+    flushData(b.block, b.bytes);
+    const u32 w = qtmLine(n);
+    GX_TextureCopy((u32*) b.block, GX_BUFFER_DIM(w >> 4, 0), (u32*) p, GX_BUFFER_DIM(w >> 4, 0), n,
+                   GX_TRANSFER_RAW_COPY(1));
+    b.vram = p;
+    b.qtmGen = ++gQtmGen;
+    gQtmUsed[(u32) (uintptr_t) p - kQtmBase] = b.block;
+    gQtmBytes += qtmRound(n);
+    gQtmBlocks++;
+    gQtmCopies++;
+    gDmas++;  // (the picture's budget; v4: not in the VRAM report's copies)
+    return true;
+}
+
+// (stage341) Back from HOME / sleep, the GPU idle: the pool's copies dropped (made again at their next draw)
+void qtmDropAll()
+{
+    if (!gQtm) {
+        return;
+    }
+    for (auto& e : gBlocks) {
+        Block& b = e.second;
+        if (b.vram && inQtm(b.vram)) {
+            b.vram = nullptr;
+            gQtmDropped++;
+        }
+    }
+    gQtmFree.clear();
+    gQtmFree[0] = kQtmPool;
+    gQtmBytes = gQtmBlocks = 0;
+    gQtmUsed.clear();
+    gQtmPend[0].cmp = gQtmPend[1].cmp = 0;
+    gQtmNext = gQtmNextIn = 0;
+}
+
+// (stage341 v2) Something else wrote the pool: off for the rest of the run (the blocks drawn from linear memory, their
+// copies made in VRAM where it has room); the VRAM split as without the QTM memory
+void qtmOff()
+{
+    qtmDropAll();
+    gQtm = false;
+    gQtmFree.clear();
+    kVramKept = 3072u << 10;
+    kVramTex = 3072u << 10;
+}
+
+// (stage341 v2) At a picture's begin, its GX queue bound and empty (the picture that used it before done): the check
+// that queue made compared (v3: before the blocks let go are freed - a copy dropped since is still compared)
+void qtmCheckDone()
+{
+    if (!gQtm || !gQtmCheckOn) {
+        return;
+    }
+    QtmCheck& c = gQtmPend[gCur];
+    if (c.cmp) {
+        GSPGPU_InvalidateDataCache(gQtmScratch[gCur], c.bytes);
+        const u8* got = gQtmScratch[gCur];
+        const u8* want = gQtmExpect[gCur];
+        if (memcmp(got, want, c.cmp)) {
+            u32 k = 0;
+            while (k + 4 <= c.cmp && !memcmp(got + k, want + k, 4)) {
+                k += 4;
+            }
+            re4_log("3ds: QTM memory: a copy there differs from its block (pool offset %u, %u bytes checked, the first "
+                    "different at +%u: %08lx, not %08lx) - something else writes it: off for the rest of the run",
+                    c.at, c.cmp, k, (unsigned long) *(const u32*) (got + (k & ~3u)),
+                    (unsigned long) *(const u32*) (want + (k & ~3u)));
+            c.cmp = 0;
+            qtmOff();
+            return;
+        }
+        gQtmCheckedBytes += c.cmp;
+        c.cmp = 0;
+    }
+}
+
+// (stage341 v2) The next check queued (after the blocks let go are freed); not one of the picture's block DMAs
+// (v3: the budget is the picture's own, zeroed after this), only the queue's room
+void qtmCheck()
+{
+    if (!gQtm || !gQtmCheckOn) {
+        return;
+    }
+    QtmCheck& c = gQtmPend[gCur];
+    const gxCmdQueue_s& q = *gQueue;
+    if (gQtmUsed.empty() || q.numEntries + kQueueForDma > q.maxEntries) {
+        return;
+    }
+    auto it = gQtmUsed.lower_bound(gQtmNext);
+    if (it == gQtmUsed.end()) {
+        it = gQtmUsed.begin();
+    }
+    if (it->first != gQtmNext) {
+        gQtmNextIn = 0;
+    }
+    gQtmNext = it->first + 1;
+    auto bi = gBlocks.find(it->second);
+    if (bi == gBlocks.end() || !bi->second.vram || !inQtm(bi->second.vram)) {
+        gQtmNextIn = 0;
+        return;
+    }
+    const Block& b = bi->second;
+    const u32 n = (b.bytes + 15) & ~15u;
+    if (b.qtmGen != gQtmNextGen || gQtmNextIn >= n) {  // (v3: another copy at that offset since - from its start)
+        gQtmNextIn = 0;
+    }
+    gQtmNextGen = b.qtmGen;
+    const u32 len = std::min(kQtmChunk, n - gQtmNextIn);
+    const u32 w = qtmLine(len);
+    GX_TextureCopy((u32*) (b.vram + gQtmNextIn), GX_BUFFER_DIM(w >> 4, 0), (u32*) gQtmScratch[gCur],
+                   GX_BUFFER_DIM(w >> 4, 0), len, GX_TRANSFER_RAW_COPY(1));
+    const u32 cmp = gQtmNextIn < b.bytes ? std::min(len, b.bytes - gQtmNextIn) : 0;
+    memcpy(gQtmExpect[gCur], b.block + gQtmNextIn, cmp);  // (v4: the block may be gone at the compare)
+    c = QtmCheck{(u32) (uintptr_t) b.vram - kQtmBase + gQtmNextIn, len, cmp};
+    gQtmNextIn += len;
+    if (gQtmNextIn < n) {
+        gQtmNext = it->first;  // (the same block's next chunk)
+    } else {
+        gQtmNextIn = 0;
+    }
+}
+
 void fromVram(const void*& vertices, const uint16_t*& indices, u32 count, Block* bp)
 {
     if (!bp) {
@@ -5237,19 +5787,25 @@ void fromVram(const void*& vertices, const uint16_t*& indices, u32 count, Block*
     }
     if (!b.vram) {
         const gxCmdQueue_s& q = *gQueue;
-        if (gDmas >= kDmasPerPicture || gVramBytes + b.bytes > kVramKept || q.numEntries + kQueueForDma > q.maxEntries) {
+        if (gDmas >= kDmasPerPicture || q.numEntries + kQueueForDma > q.maxEntries) {
             return;
         }
-        b.vram = (u8*) vramAlloc(b.bytes);
+        const bool room = gVramBytes + b.bytes <= kVramKept;
+        b.vram = room ? (u8*) vramAlloc(b.bytes) : nullptr;
         if (!b.vram) {
-            gStats.vramFailed++;
-            return;
+            if (room) {
+                gStats.vramFailed++;
+            }
+            if (!toQtm(b)) {  // (stage341) VRAM short: the QTM memory, else drawn from linear memory
+                return;
+            }
+        } else {
+            flushData(b.block, b.bytes);
+            GX_RequestDma((u32*) b.block, (u32*) b.vram, b.bytes);
+            gVramBytes += b.bytes;
+            gDmas++;
+            gStats.dmas++;
         }
-        flushData(b.block, b.bytes);
-        GX_RequestDma((u32*) b.block, (u32*) b.vram, b.bytes);
-        gVramBytes += b.bytes;
-        gDmas++;
-        gStats.dmas++;
     }
     const u8* v = (const u8*) vertices;
     if (v >= b.block && v < b.block + b.bytes) {
@@ -5259,8 +5815,10 @@ void fromVram(const void*& vertices, const uint16_t*& indices, u32 count, Block*
         gRest = b.vram + (gRest - b.block);
     }
     indices = (const uint16_t*) (b.vram + ((const u8*) indices - b.block));
-    gStats.vramDraws++;
-    gStats.vramVertices += count;
+    if (!inQtm(b.vram)) {  // (stage341 v3: the QTM pool's draws not counted as VRAM's)
+        gStats.vramDraws++;
+        gStats.vramVertices += count;
+    }
 }
 
 __attribute__((noinline)) void drawLines(const Re4GxDraw& d, const void* vertices, const uint16_t* indices, const uint32_t* bp,
@@ -5542,6 +6100,7 @@ void drawTimed(const Re4GxDraw* dp, const void* vertices, const uint16_t* indice
         }
         block = blockOf(indices);  // (after the frame's begin and the split: they free the blocks let go)
     }
+    const void* const cpuVertices = vertices;  // (stage 228) before fromVram: orthoDepth's CPU read
     if (!rowsFit(d, vertices, block)) {
         gStats.rowsOut++;
         return;
@@ -5742,7 +6301,8 @@ void drawTimed(const Re4GxDraw* dp, const void* vertices, const uint16_t* indice
             gTexMtx[u][0] = NAN;
         }
     }
-    setChannel(xfReg, vertexColor);
+    setChannel(xfReg, vertexColor,
+               kept && re4_gx_kept_one && channelFromVertex(xfReg) ? re4_gx_kept_rgba : nullptr);  // (stage 227)
     setLights(xfReg, xfMem);
     setSwitch(kTexDiv, gTexDiv && !waterPlain);
     setSwitch(kTex1, gUnits > 1);
@@ -5758,7 +6318,8 @@ void drawTimed(const Re4GxDraw* dp, const void* vertices, const uint16_t* indice
     if (gRowsMin <= gRowsMax) {
         uploadRows(xfMem);
     }
-    const bool orthoZ = orthoDepth(d, vertices, bp, xfMem, xfReg);  // (5.5; after the projection's upload)
+    const bool orthoZ = orthoDepth(d, (gOrthoCpu || inQtm(vertices)) && !inVram(cpuVertices) ? cpuVertices : vertices, bp, xfMem,
+                                   xfReg);  // (5.5; after the projection's upload; stage 228: the CPU's copy)
     gBatch.open = true;
     gBatch.layout = d.layout;
     gBatch.stride = d.stride;
@@ -5807,6 +6368,32 @@ bool objectOffset(const float* m, float x, float y, float* out)
     return true;
 }
 
+// (2026-12-05) objectOffset in two steps: what depends on the matrix alone (false: as objectOffset), then an offset.
+// The same expressions in the same order as objectOffset.
+bool objectSolve(const float* m, float* cof)
+{
+    const float a = m[0], b = m[1], c = m[2], d = m[4], e = m[5], f = m[6], g = m[8], h = m[9], i = m[10];
+    const float det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+    if (fabsf(det) < 1e-20f) {
+        return false;
+    }
+    cof[0] = e * i - f * h;
+    cof[1] = c * h - b * i;
+    cof[2] = f * g - d * i;
+    cof[3] = a * i - c * g;
+    cof[4] = d * h - e * g;
+    cof[5] = b * g - a * h;
+    cof[6] = 1.0f / det;
+    return true;
+}
+
+inline void objectSolved(const float* cof, float x, float y, float* out)
+{
+    out[0] = (cof[0] * x + cof[1] * y) * cof[6];
+    out[1] = (cof[2] * x + cof[3] * y) * cof[6];
+    out[2] = (cof[4] * x + cof[5] * y) * cof[6];
+}
+
 // GX lines (stage 6.2: the laser sight and the tracers, game/esp19.cpp, esp03/esp09; the item screen): PICA draws
 // none, so each segment becomes a quad as wide on the screen as GX draws it (BP 0x22 bits 0-7: sixths of an EFB
 // pixel, as gx_gl.cpp; at least a pixel of the top screen). Its ends move across the segment's direction on the
@@ -5837,6 +6424,10 @@ void drawLines(const Re4GxDraw& d, const void* vertices, const uint16_t* indices
     vw = vw > 0.0f ? vw : 256.0f;
     vh = vh > 0.0f ? vh : 224.0f;
     const float kNear = 0.1f;
+    // (2026-12-05) one position matrix for the whole draw: its solve once
+    const bool hoist = gLineHoist && !(d.layout & RE4_GX_V_MATRIX);
+    float cof[7];
+    const bool cofOk = hoist && objectSolve((const float*) &xfMem[(d.matrices[0] & 0xFF) * 4], cof);
     u32 made = 0;
     for (u32 s = 0; s < segments; s++) {
         const u8* v[2] = {src + ends[2 * s] * d.stride, src + ends[2 * s + 1] * d.stride};
@@ -5889,7 +6480,19 @@ void drawLines(const Re4GxDraw& d, const void* vertices, const uint16_t* indices
         bool ok = true;
         for (int k = 0; k < 2 && ok; k++) {
             float off[3];
-            ok = objectOffset(m[k], nx * wv[k] / p[0], ny * wv[k] / p[2], off);
+            if (hoist) {  // (2026-12-05)
+                ok = cofOk;
+                if (ok) {
+                    objectSolved(cof, nx * wv[k] / p[0], ny * wv[k] / p[2], off);
+                }
+                if (gLineHoist == 2) {
+                    float was[3] = {0.0f, 0.0f, 0.0f};
+                    const bool wasOk = objectOffset(m[k], nx * wv[k] / p[0], ny * wv[k] / p[2], was);
+                    gLineHoistDiffer += wasOk != ok || (ok && memcmp(was, off, sizeof(was)) != 0);
+                }
+            } else {
+                ok = objectOffset(m[k], nx * wv[k] / p[0], ny * wv[k] / p[2], off);
+            }
             for (int side = 0; side < 2 && ok; side++) {
                 u8* t = o + (2 * k + side) * d.stride;
                 memcpy(t, v[k], d.stride);
@@ -5912,6 +6515,9 @@ void drawLines(const Re4GxDraw& d, const void* vertices, const uint16_t* indices
         ix[4] = (u16) (b + 1);
         ix[5] = (u16) (b + 3);
         made++;
+    }
+    if (gLineQuickMade != ~0u) {  // (2026-12-05) RE4_3DS_LINEQUICK=2
+        lineQuickCompare(out, made, segments, d.stride, half);
     }
     if (!made) {
         return;
@@ -5965,6 +6571,193 @@ void ownCheck(const uint32_t* bp, const uint32_t* xfMem, const uint32_t* xfReg)
     }
 }
 
+// (2026-12-05) The dust's line record laid out here (Re4GxDirect linesQuick; RE4_3DS_LINEQUICK): what drawLines makes
+// of the decoder's vertices of the record, for a perspective draw of one position matrix. The modelview and the
+// projection as one matrix (x and y in EFB pixels times w), the offset across the segment as two object-space vectors
+// of the draw (objectSolve's, the half width and the projection in them): off = w (dx B - dy A). Another order of the
+// arithmetic than drawLines - not bit for bit. Returns the segments made (4 vertices of 16 bytes, 6 indices each).
+u32 lineQuickFill(const u32* words, const float* m, const float* p, float vw, float vh, float half, const float* cof,
+                  u8* out, u16* ix)
+{
+    const u32 n = words[0];
+    float X[4], Y[4], W[4], A[3], B[3];
+    for (int c = 0; c < 4; c++) {
+        X[c] = (p[0] * m[c] + p[1] * m[8 + c]) * vw;
+        Y[c] = (p[2] * m[4 + c] + p[3] * m[8 + c]) * vh;
+        W[c] = -m[8 + c];
+    }
+    const float ka = cof[6] * half / (vw * p[0]), kb = cof[6] * half / (vh * p[2]);
+    for (int c = 0; c < 3; c++) {
+        A[c] = cof[2 * c] * ka;
+        B[c] = cof[2 * c + 1] * kb;
+    }
+    const float kNear = 0.1f;
+    struct Vertex {
+        float x, y, z;
+        u32 colour;
+    };
+    const u32* q = words + 1;
+    u32 made = 0;
+    for (u32 s = 0; s < n; s++, q += 8) {
+        float a[3], b[3];
+        memcpy(a, q, sizeof(a));
+        memcpy(b, q + 3, sizeof(b));
+        float w0 = W[0] * a[0] + W[1] * a[1] + W[2] * a[2] + W[3];
+        float w1 = W[0] * b[0] + W[1] * b[1] + W[2] * b[2] + W[3];
+        if (!(w0 >= kNear && w1 >= kNear)) {  // (as drawLines: an end behind the eye moved along the segment, once)
+            if (w0 < kNear && w1 < kNear) {
+                continue;
+            }
+            if (w0 < kNear) {
+                const float t = (kNear - w0) / (w1 - w0) * 1.001f;
+                for (int c = 0; c < 3; c++) {
+                    a[c] += t * (b[c] - a[c]);
+                }
+                w0 = W[0] * a[0] + W[1] * a[1] + W[2] * a[2] + W[3];
+            } else {
+                const float t = (kNear - w1) / (w0 - w1) * 1.001f;
+                for (int c = 0; c < 3; c++) {
+                    b[c] += t * (a[c] - b[c]);
+                }
+                w1 = W[0] * b[0] + W[1] * b[1] + W[2] * b[2] + W[3];
+            }
+            if (!(w0 >= kNear && w1 >= kNear)) {
+                continue;
+            }
+        }
+        const float i0 = 1.0f / w0, i1 = 1.0f / w1;
+        float dx = (X[0] * b[0] + X[1] * b[1] + X[2] * b[2] + X[3]) * i1 - (X[0] * a[0] + X[1] * a[1] + X[2] * a[2] + X[3]) * i0;
+        float dy = (Y[0] * b[0] + Y[1] * b[1] + Y[2] * b[2] + Y[3]) * i1 - (Y[0] * a[0] + Y[1] * a[1] + Y[2] * a[2] + Y[3]) * i0;
+        const float len2 = dx * dx + dy * dy;
+        if (len2 > 1e-6f) {  // (under a thousandth of a pixel the difference above is its own rounding: no direction)
+            const float il = 1.0f / sqrtf(len2);
+            dx *= il;
+            dy *= il;
+        } else {
+            dx = 1.0f;
+            dy = 0.0f;
+        }
+        const float d0 = dx * B[0] - dy * A[0], d1 = dx * B[1] - dy * A[1], d2 = dx * B[2] - dy * A[2];
+        const u32 c0 = __builtin_bswap32(q[6]), c1 = __builtin_bswap32(q[7]);  // (r, g, b, a in memory)
+        const Vertex v[4] = {{a[0] + w0 * d0, a[1] + w0 * d1, a[2] + w0 * d2, c0},
+                             {a[0] - w0 * d0, a[1] - w0 * d1, a[2] - w0 * d2, c0},
+                             {b[0] + w1 * d0, b[1] + w1 * d1, b[2] + w1 * d2, c1},
+                             {b[0] - w1 * d0, b[1] - w1 * d1, b[2] - w1 * d2, c1}};
+        memcpy(out + made * 64, v, 64);
+        const u16 base = (u16) (made * 4);
+        const u16 six[6] = {base, (u16) (base + 1), (u16) (base + 2), (u16) (base + 2), (u16) (base + 1), (u16) (base + 3)};
+        memcpy(ix + made * 6, six, sizeof(six));
+        made++;
+    }
+    return made;
+}
+
+// RE4_3DS_LINEQUICK=2: drawLines' quads of the record against the quick layout's (kept by linesQuick just before):
+// the largest distance between the two positions of a vertex, in EFB pixels (the quad's half width is `half` pixels)
+void lineQuickCompare(const u8* out, u32 made, u32 segments, u32 stride, float half)
+{
+    const u32 quick = gLineQuickMade;
+    gLineQuickMade = ~0u;
+    gLineQuickChecked++;
+    if (quick != made || stride != 16 || segments != gLineQuickSegments) {  // (or not that record's draw)
+        gLineQuickOdd++;
+        return;
+    }
+    for (u32 i = 0; i < made * 4; i += 2) {
+        float o[2][3], n[2][3];
+        for (int k = 0; k < 2; k++) {
+            memcpy(o[k], out + (i + k) * 16, 12);
+            memcpy(n[k], gLineQuickBuf + (i + k) * 16, 12);
+            gLineQuickOdd += memcmp(out + (i + k) * 16 + 12, gLineQuickBuf + (i + k) * 16 + 12, 4) != 0;
+        }
+        float width2 = 0.0f, worst2 = 0.0f;  // (the two vertices of an end: 2 `half` pixels apart)
+        for (int c = 0; c < 3; c++) {
+            width2 += (o[0][c] - o[1][c]) * (o[0][c] - o[1][c]);
+        }
+        for (int k = 0; k < 2; k++) {
+            float d2 = 0.0f;
+            for (int c = 0; c < 3; c++) {
+                d2 += (o[k][c] - n[k][c]) * (o[k][c] - n[k][c]);
+            }
+            gLineQuickOdd += !(d2 == d2);  // (a NaN in either)
+            worst2 = d2 > worst2 ? d2 : worst2;
+        }
+        if (width2 > 0.0f) {
+            const float pixels = sqrtf(worst2 / width2) * 2.0f * half;
+            if (pixels == pixels) {
+                gLineQuickWorst = pixels > gLineQuickWorst ? pixels : gLineQuickWorst;
+            } else {
+                gLineQuickOdd++;
+            }
+        } else if (worst2 > 0.0f) {
+            gLineQuickOdd++;
+        }
+    }
+}
+
+int linesQuick(const Re4GxDraw* dp, const uint32_t* words, const uint32_t* bp, const uint32_t* xfMem,
+               const uint32_t* xfReg)
+{
+    const Re4GxDraw& d = *dp;
+    const u32 n = words[0];
+    if (!gLineQuick || !gLines || (d.layout & RE4_GX_V_MATRIX) || d.stride != 16 || n == 0 || n > 1024) {
+        return 0;
+    }
+    if (gOwnState) {  // (2026-11-19) the renderer's own state for the decoder's, as draw()
+        bp = gOwnBp, xfMem = gOwnXfMem, xfReg = gOwnXfReg;
+    }
+    const float* p = (const float*) &xfReg[0x20];
+    if (xfReg[0x26] != 0 || p[0] == 0.0f || p[2] == 0.0f) {
+        return 0;
+    }
+    const float half = fmaxf((float) (bp[0x22] & 0xFF) / 6.0f, 2.0f) * 0.5f;  // (as drawLines)
+    float vw = fabsf(asFloat(xfReg[0x1A])), vh = fabsf(asFloat(xfReg[0x1B]));
+    vw = vw > 0.0f ? vw : 256.0f;
+    vh = vh > 0.0f ? vh : 224.0f;
+    const float* m = (const float*) &xfMem[(d.matrices[0] & 0xFF) * 4];
+    float cof[7];
+    if (!objectSolve(m, cof)) {
+        return 0;
+    }
+    if (gLineQuick == 2) {  // the check: drawn the old way, compared in drawLines
+        static u16 six[1024 * 6];
+        gLineQuickMade = lineQuickFill(words, m, p, vw, vh, half, cof, gLineQuickBuf, six);
+        gLineQuickSegments = n;
+        return 0;
+    }
+    gLastBp = bp;  // (as drawTimed, which a record with nothing in view does not reach)
+    uint16_t* w = nullptr;
+    u8* out = (u8*) stage(n * 64, n * 6, &w);
+    if (!out) {
+        return 1;  // (the draw left out, as the decoder leaves it)
+    }
+    const u32 made = lineQuickFill(words, m, p, vw, vh, half, cof, out, w);
+    if (!made) {
+        return 1;
+    }
+    Re4GxDraw t = d;  // (from here as drawLines)
+    t.primitive = (d.primitive & ~0xFFu) | RE4_GX_TRIANGLES;
+    t.vertexOffset = 0;
+    t.vertexCount = made * 4;
+    t.indexOffset = 0;
+    t.indexCount = made * 6;
+    gLineDraws++;
+    gLineQuickDraws++;
+    if (!gLineJoin) {
+        flushBatch();
+    }
+    const u32 before = gStats.gpuDraws;
+    const bool open = gBatch.open && gBatch.noCull;
+    gNoCull = true;
+    drawTimed(&t, out, w, bp, xfMem, xfReg);
+    if (!gLineJoin) {
+        flushBatch();
+    }
+    gNoCull = false;
+    gLineJoined += open && gBatch.open && gStats.gpuDraws == before;
+    return 1;
+}
+
 void draw(const Re4GxDraw* dp, const void* vertices, const uint16_t* indices, const uint32_t* bp,
           const uint32_t* xfMem, const uint32_t* xfReg)
 {
@@ -6008,6 +6801,7 @@ void frame(uint32_t xfb, uint32_t width, uint32_t height)
     }
     const u64 from = svcGetSystemTick();
     flushBatch();
+    brightnessPass();  // (PR #9) the game's brightness, the GameCube's display copy filter
     if (gPipe) {
         pipeEnd();
     } else {
@@ -6048,13 +6842,17 @@ void frame(uint32_t xfb, uint32_t width, uint32_t height)
 }
 
 Re4GxDirect gDirect = {stage, draw,      xfChanged, ownerTag, frame, texture,
-                       bpWritten, keep, drop,      drawSplit, kept,  later};
+                       bpWritten, keep, drop,      drawSplit, kept,  later,
+                       linesQuick};
 
 }  // namespace
 
 // Before the game runs (main_3ds.cpp, RE4_3DS_GX=1): citro3d, the shader, the staging area.
 extern "C" int re4_3ds_gx_init(void)
 {
+    if (!qtmStart()) {  // (stage341) before citro3d binds its GX queue; (v4) false: the GPU stuck
+        return 0;
+    }
     if (!C3D_Init(kCmdBufBytes)) {
         return 0;
     }
@@ -6135,6 +6933,12 @@ extern "C" int re4_3ds_gx_init(void)
     }
     if (const char* lineJoin = getenv("RE4_3DS_LINEJOIN")) {
         gLineJoin = *lineJoin != '0';
+    }
+    if (const char* lineHoist = getenv("RE4_3DS_LINEHOIST")) {  // (2026-12-05)
+        gLineHoist = atoi(lineHoist);
+    }
+    if (const char* lineQuick = getenv("RE4_3DS_LINEQUICK")) {  // (2026-12-05)
+        gLineQuick = atoi(lineQuick);
     }
     const char* fog = getenv("RE4_3DS_FOG");
     gFogMode = fog ? atoi(fog) : 2;
@@ -6239,6 +7043,9 @@ extern "C" int re4_3ds_gx_init(void)
     if (const char* fill = getenv("RE4_3DS_FILL")) {  // (2026-11-19; the settings screen sets it at the gameplay)
         gFill = atoi(fill) < 0 || atoi(fill) > 2 ? 0 : atoi(fill);
     }
+    if (const char* bright = getenv("RE4_3DS_BRIGHTNESS")) {  // (PR #9) the game's brightness pass
+        gBrightOn = *bright != '0';
+    }
     if (const char* water = getenv("RE4_3DS_WATER")) {  // (the water's copy)
         gWaterOn = *water != '0';
     }
@@ -6267,6 +7074,9 @@ extern "C" int re4_3ds_gx_init(void)
     }
     if (const char* ortho = getenv("RE4_3DS_ORTHODEPTH")) {  // (5.5)
         gOrthoDepthOn = *ortho != '0';
+    }
+    if (const char* oc = getenv("RE4_3DS_ORTHOCPU")) {  // (stage 228)
+        gOrthoCpu = *oc != '0';
     }
     if (const char* keep = getenv("RE4_3DS_BANDKEEP")) {
         gBandKeep = atoi(keep) != 0;
@@ -6427,6 +7237,12 @@ extern "C" void re4_3ds_gx_home(int away)
         texDrop = t && *t == '1';
     }
     if (!away) {
+        if (gQtmHomeOk) {
+            qtmDropAll();  // (stage341) whatever wrote the QTM memory meanwhile: the copies there made again
+        } else if (gQtm) {  // (v5) not drained before: a draw still queued may read the pool - no new copies there
+            re4_log("3ds: QTM memory: the GPU was not drained before HOME / sleep - off for the rest of the run");
+            qtmOff();
+        }
         if (gPipe) {
             gxCmdQueueRun(gQueues[gRun]);
         }
@@ -6499,6 +7315,7 @@ extern "C" void re4_3ds_gx_home(int away)
         }
     }
     bool ok = drain("the app's commands");
+    gQtmHomeOk = ok;  // (stage341 v5)
     bool neutralSent = false;
     if (ok && neutral && gPipe) {  // (citro3d stays in its frame in the pipeline: a list can go at any time)
         gxCmdQueueClear(gQueue);    // (libctru's running one, idle: what is added starts by itself)
@@ -6531,7 +7348,7 @@ extern "C" void re4_3ds_gx_home(int away)
     }
     u32 blockN = 0, blockBytes = 0;
     for (auto& e : gBlocks) {
-        if (e.second.vram && !e.second.pending) {
+        if (e.second.vram && !e.second.pending && !inQtm(e.second.vram)) {  // (stage341 v2: not the QTM pool)
             const u32 a = (u32) (uintptr_t) e.second.vram;
             blockN++;
             blockBytes += e.second.bytes;
@@ -6637,7 +7454,12 @@ extern "C" void re4_3ds_gx_frame(int log)
             gUnkept / f);
     gUnkept = 0;
     re4_log("3ds: lines (2026-11-09, RE4_3DS_LINEJOIN %d): per picture %.1f GX line draws, %.1f of them joined to the line "
-            "draw before", (int) gLineJoin, gLineDraws / f, gLineJoined / f);
+            "draw before; RE4_3DS_LINEHOIST %d, %u offsets differ so far", (int) gLineJoin, gLineDraws / f,
+            gLineJoined / f, gLineHoist, (unsigned) gLineHoistDiffer);
+    re4_log("3ds: line records (2026-12-05, RE4_3DS_LINEQUICK %d): per picture %.1f laid out by the renderer; the "
+            "check: %u draws so far, the largest distance %.3g EFB pixels, %u odd", gLineQuick, gLineQuickDraws / f,
+            (unsigned) gLineQuickChecked, (double) gLineQuickWorst, (unsigned) gLineQuickOdd);
+    gLineQuickDraws = 0;
     gLineDraws = gLineJoined = 0;
     const double ms = CPU_TICKS_PER_MSEC * f;
     re4_log("3ds: GX renderer time per picture: draw() %.2f ms (%.2f us a draw), waits for the GPU %.2f ms, GPU drawing "
@@ -6776,6 +7598,12 @@ extern "C" void re4_3ds_gx_frame(int log)
     u32 liveKb = 0;
     for (auto& e : gTextures) {
         liveKb += e.second->bytes;
+    }
+    if (gQtm) {  // (stage341)
+        re4_log("3ds: QTM memory: %u of the cache's blocks there (%u of %u KB); this window %u copied in, %u refused "
+                "(full), %u KB checked; dropped after HOME / sleep %u in all",
+                gQtmBlocks, gQtmBytes >> 10, kQtmPool >> 10, gQtmCopies, gQtmFull, gQtmCheckedBytes >> 10, gQtmDropped);
+        gQtmCopies = gQtmFull = gQtmCheckedBytes = 0;
     }
     re4_log("3ds: textures (VRAM from picture %u, taken back from picture %u, LOD +1 from picture %u, PICA formats from "
             "picture %u): per picture %.0f "
@@ -7420,6 +8248,59 @@ extern "C" int re4_3ds_tex_preload_step(void)
 {
     return preStep() ? 1 : 0;
 }
+
+#ifndef RE4_3DS_RELEASE
+// (stage257) readPad (input_3ds.cpp): the top screen of this frame as a BMP (RE4_3DS_SHOTS)
+extern "C" void re4_3ds_shot(unsigned frame)
+{
+    if (!gPipe) {
+        re4_log("3ds: shot of frame %u skipped: only with the pipeline (RE4_3DS_PIPE) (RE4_3DS_SHOTS)", frame);
+        return;
+    }
+    if (__atomic_load_n(&gShotQuit, __ATOMIC_SEQ_CST)) {
+        return;
+    }
+    if (!gShotThread) {  // (the buffer: the GX thread's, pipeEnd)
+        LightEvent_Init(&gShotDone, RESET_ONESHOT);
+        s32 prio = 0x30;
+        svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+        gShotThread = threadCreate(shotWriter, nullptr, 16 * 1024, prio + 1 > 0x3F ? 0x3F : prio + 1, -2, false);
+        if (!gShotThread) {
+            re4_log("3ds: shot of frame %u skipped: no writer thread (RE4_3DS_SHOTS)", frame);
+            return;
+        }
+    }
+    if (__atomic_exchange_n(&gShotBusy, 1, __ATOMIC_SEQ_CST)) {
+        re4_log("3ds: shot of frame %u skipped: the one before is still being written (RE4_3DS_SHOTS)", frame);
+        return;
+    }
+    __atomic_store_n(&gShotWant, frame ? frame : 1u, __ATOMIC_SEQ_CST);
+}
+
+// (stage257) re4_3ds_finish (system_3ds.cpp), after re4_gxq_park(1) - the GX thread and the GPU done: no new shot, the
+// one being written finished, the writer joined before the services go (never with it alive: a writer stuck in
+// the SD blocks the end - the runner's watchdog sees it)
+extern "C" void re4_3ds_shot_stop(void)
+{
+    if (!gShotThread) {
+        return;
+    }
+    if (__atomic_exchange_n(&gShotWant, 0u, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&gShotBusy, 0, __ATOMIC_SEQ_CST);  // asked, never queued
+    }
+    for (int i = 0; i < 1500 && __atomic_load_n(&gShotBusy, __ATOMIC_SEQ_CST); i++) {  // 15 s
+        svcSleepThread(10000000LL);
+    }
+    if (__atomic_load_n(&gShotBusy, __ATOMIC_SEQ_CST)) {
+        re4_log("3ds: shot of frame %u never finished (RE4_3DS_SHOTS)", (unsigned) gShotFrame);
+    }
+    __atomic_store_n(&gShotQuit, 1, __ATOMIC_SEQ_CST);
+    LightEvent_Signal(&gShotDone);
+    threadJoin(gShotThread, U64_MAX);  // (a copy never done: the writer still waits on gShotDone - signalled above)
+    threadFree(gShotThread);
+    gShotThread = nullptr;
+}
+#endif
 
 // the GX thread: anything to read ahead (off: never - the loop as before)
 extern "C" int re4_3ds_tex_preload_wants(void)

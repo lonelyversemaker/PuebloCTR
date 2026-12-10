@@ -43,6 +43,10 @@ extern "C" void re4_audio_stats(unsigned* blocks, unsigned* fill, unsigned* over
                                 unsigned* skips);
 extern "C" volatile unsigned re4_audio_speed_q16;  // stage 6.1b: the AI clock's speed (65536: real time)
 extern "C" volatile int re4_audio_stretch_on;
+// runtime/dsp.cpp (stage310): the DSP lists' parts since the last call, for the log
+extern "C" void re4_dsp_phases(unsigned long long* aux, unsigned long long* voices, unsigned long long* list,
+                               unsigned* lists, unsigned long long* least, unsigned* voiceMs,
+                               unsigned* silentMs, unsigned* cubicMs, unsigned* auxCalls, unsigned* auxZero);
 
 namespace {
 
@@ -66,6 +70,7 @@ int gCore;
 // the thread spent filling them
 u32 gQueued, gShort, gSkips;
 u64 gFillTicks;
+u64 gFillMin = ~0ull;  // (stage310) the least ticks a buffer took (the cost without being preempted, about)
 // the DSP's thread (re4_3ds_dsp_thread_start): lists, the worker's ticks on them, the game's waits that found the list
 // still running and their ticks
 u32 gDspLists, gDspBlocked;
@@ -93,6 +98,16 @@ float gOla[kH * 2];     // the frame before's second half, windowed
 int16_t gOut[kH * 2];
 int gOutLen, gOutAt;
 u32 gHops, gSearched, gDryFrames;
+// (stage310) RE4_3DS_STRETCH_MAP 1: after a hop at speed 1 the time map on the next frame's start (before: on this
+// frame's, so the first searched hop after one centred its search 10 ms back and replayed sound - the ring then sat
+// over its drain threshold and the search ran in ~97 % of the hops); RE4_3DS_STRETCH_LAZY N (frames; implies the
+// map): the natural continuation while the map is within N frames of it, the search only beyond. For the log: the
+// search's ticks and least ticks, the jumps back and the frames they replayed
+int gStretchMap, gStretchLazy;
+u64 gSearchTicks;
+u64 gSearchMin = ~0ull;
+u32 gBackJumps, gBackFrames, gQuietHops;
+u32 gNarrowed;  // (stage310 v3) searched hops whose window came down to the input the ring held
 double gSpeedSum;
 float gRef[kH / 4], gCand[(2 * kDelta + kH) / 4 + 2];
 
@@ -126,13 +141,39 @@ void inNeed(long long end, long long keep)
     }
 }
 
+// (stage310 v3) The input up to `end` in gIn, only what the ring holds (no silence: the cache's end stays where the
+// input is)
+void inHave(long long end)
+{
+    while (gInBase + gInLen < end && gInLen < kIn) {
+        int n = (int) (end - (gInBase + gInLen));
+        n = n > kIn - gInLen ? kIn - gInLen : n;
+        const int got = re4_audio_take(gIn + gInLen * 2, n);
+        gInLen += got;
+        if (got < n) {
+            break;
+        }
+    }
+}
+
 // One hop: kH output frames into gOut.
 void hop(double s)
 {
     const long long nat = gPrev + kH;
     long long x = nat;
-    if (s == 1.0) {
-        gPos = (double) nat;  // (the time map follows: within kDelta of it already)
+    bool search = s != 1.0;
+    if (search && gStretchLazy > 0) {  // (stage310) the natural continuation while the map is near it
+        const double dev = gPos - (double) nat;
+        search = dev > (double) gStretchLazy || dev < -(double) gStretchLazy;
+    }
+    if (!search) {
+        if (!gStretchMap) {
+            gPos = (double) nat;  // (the time map follows: within kDelta of it already)
+        } else if (s == 1.0 && !gStretchLazy) {
+            gPos = (double) (nat + kH);  // (stage310) the next frame's start: where the next hop's search centres
+        } else {
+            gPos += s * kH;  // (stage310, lazy) the map goes on (its lead or lag kept); the natural continuation
+        }
         inNeed(x + kL, gPrev);
     } else {
         const long long nominal = (long long) (gPos + 0.5);
@@ -141,13 +182,38 @@ void hop(double s)
         lo = lo < 0 ? 0 : lo;
         hi = hi < lo ? lo : hi;
         const long long keep = (nat < lo ? nat : lo);
-        inNeed((hi > nat ? hi : nat) + kL, keep);
+        if (gStretchMap) {
+            // (stage310 v3) silence only up to what the hop must read (the reference at nat, the window's start), the
+            // rest of the window only from the ring; the window then within the input there is
+            inNeed((lo > nat ? lo : nat) + kL, keep);
+            inHave(hi + kL);
+            const long long have = gInBase + gInLen - kL;
+            if (hi > have) {
+                hi = have < lo ? lo : have;
+                gNarrowed++;
+            }
+        } else {
+            inNeed((hi > nat ? hi : nat) + kL, keep);
+        }
+        const u64 searchFrom = svcGetSystemTick();  // (stage310)
         if (nat >= gInBase) {
             // the reference: the natural continuation's first kH frames, mono at a quarter of the rate
             for (int k = 0; k < kH / 4; k++) {
                 const int16_t* p = inAt(nat + 4 * k);
                 gRef[k] = (float) p[0] + (float) p[1];
             }
+            // (stage310, with the map) a silent reference: every lag scores 0 and the search took the window's first
+            // (up to kDelta back: replayed again); now the map's own position, without the search. (v3) Silent as
+            // the scores read it: the mono L + R at a quarter of the rate all zero (L = -R too: the surround folded
+            // in opposite phase)
+            bool quiet = gStretchMap;
+            for (int k = 0; quiet && k < kH / 4; k++) {
+                quiet = gRef[k] == 0.0f;
+            }
+            if (quiet) {
+                x = nominal < lo ? lo : nominal > hi ? hi : nominal;
+                gQuietHops++;
+            } else {
             const int span = (int) (hi - lo) + kH;
             const int n4 = span / 4;
             for (int k = 0; k < n4; k++) {
@@ -202,10 +268,20 @@ void hop(double s)
             }
             x = bestX;
             gSearched++;
+            const u64 took = svcGetSystemTick() - searchFrom;  // (stage310)
+            gSearchTicks += took;
+            gSearchMin = took < gSearchMin ? took : gSearchMin;
+            }  // (stage310: the quiet reference's else)
+        } else if (gStretchMap) {  // (stage310 v3) within the window (its end: the input there is)
+            x = nominal < lo ? lo : nominal > hi ? hi : nominal;
         } else {
             x = nominal < gInBase ? gInBase : nominal;
         }
         gPos += s * kH;
+    }
+    if (x < nat) {  // (stage310) a jump back: sound played again
+        gBackJumps++;
+        gBackFrames += (u32) (nat - x);
     }
     const int16_t* p = inAt(x);
     for (int n = 0; n < kH; n++) {
@@ -310,7 +386,9 @@ void audioMain(void*)
             refill(pcm);
             DSP_FlushDataCache(pcm, gFrames * 4);
             ndspChnWaveBufAdd(0, &b);
-            gFillTicks += svcGetSystemTick() - t0;
+            const u64 took = svcGetSystemTick() - t0;  // (stage310: and its least)
+            gFillTicks += took;
+            gFillMin = took < gFillMin ? took : gFillMin;
             gQueued++;
         }
         const u64 now = svcGetSystemTick();
@@ -319,12 +397,20 @@ void audioMain(void*)
             unsigned blocks, fill, overruns, underruns, skips;
             re4_audio_stats(&blocks, &fill, &overruns, &underruns, &skips);
             re4_log("3ds: sound out: %u buffers in %.1f s, %u of them short (the ring ran dry), %u skips; ring %u ms; "
-                    "filling %.2f ms/s (core %d)",
-                    gQueued, s, gShort, gSkips, fill / 32, gFillTicks / (double) CPU_TICKS_PER_MSEC / s, gCore);
+                    "filling %.2f ms/s (core %d); at least %.3f ms a buffer (stage310)",
+                    gQueued, s, gShort, gSkips, fill / 32, gFillTicks / (double) CPU_TICKS_PER_MSEC / s, gCore,
+                    gFillMin != ~0ull ? gFillMin / (double) CPU_TICKS_PER_MSEC : 0.0);
             if (gStretch && gHops) {
-                re4_log("3ds: sound stretch (6.1b): %u hops, %u of them searched, speed mean %.3f", gHops,
-                        gSearched, gSpeedSum / gHops);
-                gHops = gSearched = 0;
+                re4_log("3ds: sound stretch (6.1b): %u hops, %u of them searched, speed mean %.3f; (stage310) the "
+                        "search %.2f ms/s, at least %.3f ms one; %u jumps back, %.1f ms replayed; %u hops on silence at the map, %u "
+                        "windows cut to the input there (the map %d, lazy %d)",
+                        (unsigned) gHops, (unsigned) gSearched, gSpeedSum / gHops,
+                        gSearchTicks / (double) CPU_TICKS_PER_MSEC / s,
+                        gSearchMin != ~0ull ? gSearchMin / (double) CPU_TICKS_PER_MSEC : 0.0, (unsigned) gBackJumps,
+                        gBackFrames / 32.0, (unsigned) gQuietHops, (unsigned) gNarrowed, gStretchMap, gStretchLazy);
+                gHops = gSearched = gBackJumps = gBackFrames = gQuietHops = gNarrowed = 0;
+                gSearchTicks = 0;
+                gSearchMin = ~0ull;
                 gSpeedSum = 0.0;
             }
             gQueued = gShort = gSkips = 0;
@@ -338,7 +424,26 @@ void audioMain(void*)
                 gDspLists = gDspBlocked = 0;
                 gDspWorkTicks = gDspWaitTicks = 0;
             }
+            {  // (stage310) the DSP lists' parts (runtime/dsp.cpp; ticks on the worker's core, preemption included;
+               // the batch the worker published at a list's end after the last call: one window late)
+                unsigned long long aux, voices, list;
+                unsigned long long least;
+                unsigned lists, voiceMs, silentMs, cubicMs, auxCalls, auxZero;
+                re4_dsp_phases(&aux, &voices, &list, &lists, &least, &voiceMs, &silentMs, &cubicMs, &auxCalls,
+                               &auxZero);
+                if (lists) {
+                    const double ms = (double) CPU_TICKS_PER_MSEC * lists;
+                    re4_log("3ds: DSP lists' parts (stage310): %u lists, %.3f ms each from the effects to the output (at "
+                            "least %.3f): the effects "
+                            "%.3f, the voices %.3f, the rest %.3f; %.1f voices a list, %.1f %% of their ms mixed into "
+                            "nothing, %.1f %% with the cubic; the effects' input all zero in %u of %u calls",
+                            lists, (aux + list) / ms, least / (double) CPU_TICKS_PER_MSEC, aux / ms, voices / ms,
+                            (list - voices) / ms, voiceMs / 5.0 / lists, voiceMs ? 100.0 * silentMs / voiceMs : 0.0,
+                            voiceMs ? 100.0 * cubicMs / voiceMs : 0.0, auxZero, auxCalls);
+                }
+            }
             gFillTicks = 0;
+            gFillMin = ~0ull;  // (stage310)
             logAt = now;
         }
         LightEvent_Wait(&gWake);
@@ -353,12 +458,17 @@ int setting(const char* name, int fallback)
 
 // ---------------------------------------------------------------- the DSP's lists on core 1
 LightEvent gDspGo, gDspDone;
+Thread gDspThread;  // (stage325) joinable: re4_3ds_dsp_thread_stop
+volatile int gDspQuit;
 
 void dspMain(void*)
 {
     re4_3ds_log_fpscr("DSP worker thread");
     for (;;) {
         LightEvent_Wait(&gDspGo);
+        if (__atomic_load_n(&gDspQuit, __ATOMIC_ACQUIRE)) {  // (stage325) the end: nothing handed over any more
+            return;
+        }
         __dmb();
         const u64 t0 = svcGetSystemTick();
         re4_dsp_work();
@@ -449,6 +559,15 @@ int re4_3ds_audio_start(void)
         gBuf[i].nsamples = (u32) gFrames;
         gBuf[i].status = NDSP_WBUF_FREE;
     }
+    // (stage310) the stretch's settings and window before the output thread starts (before: after it - its first
+    // refills could miss the stretch or read the window being made)
+    gStretchLazy = setting("RE4_3DS_STRETCH_LAZY", 0);
+    gStretchLazy = gStretchLazy < 0 ? 0 : gStretchLazy > kDelta ? kDelta : gStretchLazy;
+    gStretchMap = setting("RE4_3DS_STRETCH_MAP", 0) != 0 || gStretchLazy > 0;
+    gStretch = setting("RE4_3DS_STRETCH", 1) != 0;
+    if (gStretch) {
+        stretchInit();
+    }
     LightEvent_Init(&gWake, RESET_ONESHOT);
     ndspSetCallback(frameCallback, nullptr);
     gRun = true;
@@ -476,12 +595,18 @@ int re4_3ds_audio_start(void)
         return 0;
     }
     gOn = true;
-    gStretch = setting("RE4_3DS_STRETCH", 1) != 0;
-    if (gStretch) {
-        stretchInit();
+    if (gStretch) {  // (stage310: the setting and the window above, before the thread)
         re4_audio_stretch_on = 1;
     }
     re4_log("3ds: sound stretch in time (6.1b, cutscenes at the game's speed): %s", gStretch ? "on" : "off");
+    if (gStretch) {
+        re4_log("3ds: sound stretch (stage310): after speed 1 the time map on %s (RE4_3DS_STRETCH_MAP); the search %s "
+                "(RE4_3DS_STRETCH_LAZY %d)",
+                gStretchMap ? "the next frame's start" : "this frame's start, as before",
+                gStretchLazy ? "only where the map is that many frames from the natural continuation"
+                             : "in every hop off speed 1, as before",
+                gStretchLazy);
+    }
     re4_log("3ds: sound out on ndsp channel 0: 32 kHz stereo, %d buffers of %d frames (%.0f ms), thread on core %d",
             gBuffers, gFrames, gBuffers * gFrames / 32.0, gCore);
     return 1;
@@ -495,13 +620,21 @@ void re4_3ds_dsp_thread_start(void)
         return;  // the DSP's mixing on the game's thread
     }
     const int core = setting("RE4_3DS_DSPTHREAD_CORE", 1);
-    const int priority = setting("RE4_3DS_DSPTHREAD_PRIO", core == 1 ? 0x18 : 0x2e);
+    // (stage310) core 3: below the skinning jobs' worker (0x2f, gx_thread_3ds.cpp), which the frame waits for (r205:
+    // above it the frame was later; below it the lists still fit - 32 queued lists are 160 ms, and in dmdr3c30 /
+    // dm163 the game never waited for room). (v3) "0x.." read as hex, anything else as decimal ("0x2e" and "46"; atoi
+    // read "0x2e" as 0, outside the application's 0x18-0x3f: no thread; base 0 would read "048" as octal)
+    const char* prio = getenv("RE4_3DS_DSPTHREAD_PRIO");
+    const bool hex = prio && prio[0] == '0' && (prio[1] == 'x' || prio[1] == 'X');
+    const int priority =
+        prio && *prio ? (int) strtol(prio, nullptr, hex ? 16 : 10) : core == 1 ? 0x18 : core == 3 ? 0x30 : 0x2e;
     if (core == 1) {
         APT_SetAppCpuTimeLimit((u32) setting("RE4_3DS_AUDIO_CORE1", 50));
     }
     LightEvent_Init(&gDspGo, RESET_ONESHOT);
     LightEvent_Init(&gDspDone, RESET_ONESHOT);
-    if (!threadCreate(dspMain, nullptr, 32 * 1024, priority, core, true)) {
+    gDspThread = threadCreate(dspMain, nullptr, 32 * 1024, priority, core, false);  // (stage325) joinable
+    if (!gDspThread) {
         re4_log("3ds: no thread on core %d (priority 0x%x) for the DSP: its mixing stays on the game's thread", core,
                 priority);
         return;
@@ -516,6 +649,31 @@ void re4_3ds_dsp_thread_start(void)
     re4_log("3ds: the DSP's mixing on a thread on core %d (priority 0x%x)", core, priority);
 }
 
+// (stage325) The end of the app (system_3ds.cpp re4_3ds_finish, the game's thread, before re4_3ds_audio_stop): the
+// DSP lists' worker ends. The lists queued run out and the next ones run on the game's thread (re4_dsp_set_worker
+// nullptr); the worker, woken with the stop flag, returns; its kernel handle is waited for before its Thread is freed
+// (libctru's join returns at the thread's own 'finished' flag); no time limit (v2), a bad handle: kept.
+void re4_3ds_dsp_thread_stop(void)
+{
+    if (!gDspThread) {
+        return;
+    }
+    const u64 t0 = svcGetSystemTick();
+    gDspFrom = 0;  // (RE4_3DS_DSPTHREAD > 1: a takeover not yet done stays undone)
+    re4_dsp_set_worker(nullptr, nullptr);
+    const Handle h = threadGetHandle(gDspThread);
+    __atomic_store_n(&gDspQuit, 1, __ATOMIC_RELEASE);
+    __dmb();  // (v2, Codex) the flag before the signal: an old signal still set takes LightEvent_Signal's short path
+    LightEvent_Signal(&gDspGo);
+    const bool ended = svcWaitSynchronization(h, U64_MAX) == 0;  // (v2) no limit: only 0 is the end
+    if (ended) {
+        threadFree(gDspThread);
+        gDspThread = nullptr;
+    }
+    re4_log("3ds: the end: the DSP lists' worker joined %d, %.1f ms (stage325)", ended ? 1 : 0,
+            (svcGetSystemTick() - t0) / (double) CPU_TICKS_PER_MSEC);
+}
+
 // Stops the output before the app ends (system_3ds.cpp re4_3ds_finish). The thread is woken here: on HOME or the
 // power button the DSP's callbacks may stop coming (REGTA's order), and the thread ends before the buffers go.
 void re4_3ds_audio_stop(void)
@@ -524,11 +682,19 @@ void re4_3ds_audio_stop(void)
         return;
     }
     gOn = false;
+    // (stage325) the output thread's kernel end waited for, no time limit: before, after 1 s the buffers went under it
+    const Handle h = gThread ? threadGetHandle(gThread) : 0;
     gRun = false;
+    __dmb();
     LightEvent_Signal(&gWake);
-    threadJoin(gThread, 1000000000ull);  // done with the buffers
-    threadFree(gThread);
-    gThread = nullptr;
+    if (gThread) {
+        if (svcWaitSynchronization(h, U64_MAX) != 0) {  // (v3, Codex) not ended: its buffers and NDSP left alone
+            re4_log("3ds: the end: the sound output thread not joined (stage325): NDSP and its buffers left");
+            return;
+        }
+        threadFree(gThread);  // done with the buffers
+        gThread = nullptr;
+    }
     ndspSetCallback(nullptr, nullptr);
     ndspChnWaveBufClear(0);
     ndspExit();

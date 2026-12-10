@@ -1,0 +1,45 @@
+# Port patch 0394 (2026-12-04): the skinning jobs' vertices through runtime/skin_int.cpp (RE4_SKIN_INT:
+# fixed point, SMLAWB/SMLAWT, the palette converted once a job; else Sk1Pairs as before); the palette's
+# count told at its making, the switch read on the game's thread. Lines do not move.
+diff -ruN a/src/game/trans.cpp b/src/game/trans.cpp
+--- a/src/game/trans.cpp	2026-12-05 00:18:06.106222006 +0900
++++ b/src/game/trans.cpp	2026-12-05 00:18:06.205286426 +0900
+@@ -3166,7 +3166,7 @@
+ 
+ // A job from where it stands to its end (1), or 0 when `yield` and records came for the GX thread (re4_skin_yield_fn,
+ // asked between pieces of kRe4SkinPiece vertices): the GX thread goes on with it later, in its own scratch.
+-static int re4SkinRun(Re4SkinCursor& c, Re4SkinScratch& s, bool yield)
++extern "C" void re4_skin_int_made(int si, unsigned n, unsigned verts); extern "C" void re4_skin_int_verts(int kind, void* dst, const void* src, unsigned n, unsigned gqr, const unsigned char* lc, int si, void (*flt)(void*, const void*, unsigned long, unsigned long, const unsigned char*)); /* port: runtime/skin_int.cpp (patch 0394) */ static int re4SkinRun(Re4SkinCursor& c, Re4SkinScratch& s, bool yield)
+ {
+     const Re4SkinJob& j = re4SkinJobs[c.job];
+     if (!c.mats) {
+@@ -3181,7 +3181,7 @@
+             } else {
+                 re4WeightPaletteTo((cWeight*) p.w, p.n, s.mats, s.lc);
+             }
+-            c.made = 1;
++            c.made = 1; { u32 re4V = 0; for (u32 t = 0; t < p.tasks; t++) { re4V += re4SkinTasks[p.task + t].n; } re4_skin_int_made((int) (&s - re4SkinScratch), (unsigned) p.n, (unsigned) re4V); } /* port (patch 0394) */
+         }
+         for (; c.task < p.tasks; c.task++, c.vtx = 0) {
+             const Re4SkinTask& v = re4SkinTasks[p.task + c.task];
+@@ -3191,9 +3191,9 @@
+                 }
+                 const u32 k = v.n - c.vtx < kRe4SkinPiece ? v.n - c.vtx : kRe4SkinPiece;
+                 if (v.kind) {
+-                    Sk1Pairs<1>((s8*) v.dst + c.vtx * 3, (const s8*) v.src + c.vtx * 4, k, v.gqr, s.lc);
++                    re4_skin_int_verts(1, (s8*) v.dst + c.vtx * 3, (const s8*) v.src + c.vtx * 4, k, v.gqr, s.lc, (int) (&s - re4SkinScratch), (void (*)(void*, const void*, unsigned long, unsigned long, const unsigned char*)) &Sk1Pairs<1>); /* port (patch 0394): fixed point or Sk1Pairs */
+                 } else {
+-                    Sk1Pairs<0>((s16*) v.dst + c.vtx * 3, (const s16*) v.src + c.vtx * 4, k, v.gqr, s.lc);
++                    re4_skin_int_verts(0, (s16*) v.dst + c.vtx * 3, (const s16*) v.src + c.vtx * 4, k, v.gqr, s.lc, (int) (&s - re4SkinScratch), (void (*)(void*, const void*, unsigned long, unsigned long, const unsigned char*)) &Sk1Pairs<0>); /* port (patch 0394): fixed point or Sk1Pairs */
+                 }
+                 c.vtx += k;
+             }
+@@ -3229,7 +3229,7 @@
+     if (re4SkinOn < 0) {
+         const char* e = getenv("RE4_SKIN_JOBS");
+         re4SkinOn = e ? atoi(e) : 1; re4SkinLazyInit();  /* port (patch 0352) */
+-        Sk1Pairs<0>(0, 0, 0, 0x00070007);  // their getenv once, here on the game's thread (no vertices)
++        re4_skin_int_made(-1, 0, 0); /* port (patch 0394): RE4_SKIN_INT */ Sk1Pairs<0>(0, 0, 0, 0x00070007);  // their getenv once, here on the game's thread (no vertices)
+         Sk1Pairs<1>(0, 0, 0, 0x00060006);
+     }
+     if (on && re4SkinLate) {

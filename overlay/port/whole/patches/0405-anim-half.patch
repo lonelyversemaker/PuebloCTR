@@ -1,0 +1,215 @@
+# The 3DS port: a far enemy takes its pose every other frame, RE4_ANIMHALF=D (game units from Leon;
+# runtime/part_cull.cpp re4_anim_half_*). MotionMove keeps the parts' local matrices of such a model on a full frame
+# and puts them back on the next one in place of the keys, the blends and IK; the root, the motions' frames and
+# their sequences move every frame. Unset or 0 (default): as it was. No line numbers move (the calls on existing
+# lines, the new functions at the end). A port patch.
+diff -ruN a/src/game/model.cpp b/src/game/model.cpp
+--- a/src/game/model.cpp	2026-12-07 18:06:47.280539783 +0900
++++ b/src/game/model.cpp	2026-12-07 18:06:47.531852348 +0900
+@@ -164,9 +164,9 @@
+ }
+ 
+ // Frees the parts list.
+-void cModel::releaseJoint()
++extern "C" void re4_anim_half_forget(const void* m); /* port (patch 0405) */ void cModel::releaseJoint()
+ {
+-    if (pList != NULL) {
++    if (pList != NULL) { re4_anim_half_forget(this);  /* port (patch 0405): its kept pose goes with the parts */
+         releasePartsList(0);
+     }
+ }
+diff -ruN a/src/game/motion.cpp b/src/game/motion.cpp
+--- a/src/game/motion.cpp	2026-12-07 18:06:47.261170823 +0900
++++ b/src/game/motion.cpp	2026-12-07 18:06:47.531585521 +0900
+@@ -411,7 +411,7 @@
+     }
+ }
+ 
+-// One frame of the model's motion: root movement, the main motion, the blend motion, leg IK, the
++static int re4AnimHalfSkip(cModel* pEm); static void re4AnimHalfKeep(cModel* pEm);  /* port: RE4_ANIMHALF */ // One frame of the model's motion: root movement, the main motion, the blend motion, leg IK, the
+ // hokan interpolation and the quaternion blend table. Returns Mot_state (1/2 looped, 4/8 ended).
+ u32 MotionMove(cModel* pEm, CAMERA* pCamera)
+ {
+@@ -451,7 +451,7 @@
+         }
+         MotionAddSpeed(pEm, &pEm->Motion, &spd, &rot);
+     }
+-    MotionMoveCore(pEm, &pEm->Motion, 0);
++    if (re4AnimHalfSkip(pEm)) { return pEm->Motion.Mot_state; } MotionMoveCore(pEm, &pEm->Motion, 0);
+     MotionSequenceCtrl(&pEm->Motion);
+     pEm->partsMatCalc();
+     pEm->Motion.Mot_attr &= ~0x2000;
+@@ -604,7 +604,7 @@
+             }
+         }
+     }
+-    pEm->ang.y = LIMIT_ANGLE(pEm->ang.y);
++    re4AnimHalfKeep(pEm); pEm->ang.y = LIMIT_ANGLE(pEm->ang.y);
+     return pEm->Motion.Mot_state;
+ }
+ 
+@@ -1607,3 +1607,164 @@
+         lbl_80314C44.z = 2.0f;
+     }
+ }
++
++// port (patch 0325; RE4_ANIMHALF in runtime/part_cull.cpp): an enemy far from Leon takes its pose every other
++// frame. On a full frame MotionMove keeps the parts' local matrices it leaves (after IK, the blends, the double
++// joints); on the next one it moves the root and the motions' frames as always and puts the kept matrices back in
++// place of the keys, the blends and IK, then the world matrices once. What a caller adds on top after MotionMove
++// (em10: the finger, the root's lift) goes on the same pose as on a full frame.
++extern "C" float re4_anim_half_d2(void);
++extern "C" void re4_anim_half_why(int why);
++extern "C" void* re4_anim_half_get(const void* m, const void* k0, const void* k1, unsigned parts, unsigned id, float f0, float f1,
++                                   float s0, float s1, const void* list);
++extern "C" void* re4_anim_half_put(const void* m, const void* k0, const void* k1, unsigned parts, unsigned id, float f0, float f1,
++                                   float s0, float s1, const void* list);
++
++// (Codex v2, 2) the blend motion takes part in the pose (MotionMove samples it): its keys only then
++static MOTION_INFO* re4AnimHalfB(cModel* pEm)
++{
++    MOTION_INFO* b = pEm->pMotionB;
++
++    return b != 0 && b->pMot != 0 && ((b->Mot_flag & 0x80000000) || b->Brate != 0.0f) ? b : 0;
++}
++
++static int re4AnimHalfFar(cModel* pEm)
++{
++    const f32 d2 = re4_anim_half_d2();
++    MOTION_INFO* b = pEm->pMotionB;
++    f32 dx;
++    f32 dy;
++    f32 dz;
++
++    if (d2 <= 0.0f || pEm->kindid != 0 || pPL == 0 || pPL == pEm || (cModel*) pSUB == pEm) {
++        return 0;
++    }
++    dx = pEm->pos.x - pPL->pos.x;
++    dy = pEm->pos.y - pPL->pos.y;
++    dz = pEm->pos.z - pPL->pos.z;
++    if (dx * dx + dy * dy + dz * dz <= d2) {
++        re4_anim_half_why(0);
++        return 0;
++    }
++    if (pEm->Motion.pMot == 0) { re4_anim_half_why(1); return 0; }
++    if (pEm->Motion.Hokan_cnt != 0) { re4_anim_half_why(2); return 0; }
++    if (pEm->Motion.pAttachCam != 0 || (b != 0 && b->pAttachCam != 0) || StaFlagChk(pG, STA_EVENT) || StaFlagChk(pG, STA_SUSPEND)) { re4_anim_half_why(3); return 0; }  /* (Codex 2: events) */
++    if (pEm->pList == 0) { re4_anim_half_why(4); return 0; }
++    re4_anim_half_why(5);
++    return 1;
++}
++
++static unsigned re4AnimHalfParts(cModel* pEm)
++{
++    unsigned n = 0;
++    cParts* p;
++
++    for (p = pEm->pList; p != 0; p = p->pList) {
++        if (p->motParts.flags & 2) {
++            return 0;  // (Codex 3) a part whose world matrix its owner writes: every frame in full
++        }
++        n++;
++    }
++    return n;
++}
++
++// (Codex 1) the frame a motion's keys are taken at on this frame (as MotionMoveCore: before its sequence moves on)
++static float re4AnimHalfAt(MOTION_INFO* w)
++{
++    if (w == 0 || w->pMot == 0) {
++        return 0.0f;
++    }
++    return !(w->Mot_attr & 0x8000) ? (float) SEQ_FRAME(w->Seq.Frame) : (float) w->Seq_frame;
++}
++
++// MotionMoveCore without the keys: the motion's frames, the root matrix, the flags it clears.
++static void re4AnimHalfFrames(cModel* pEm, MOTION_INFO* w)
++{
++    if (w->pMot == 0) {
++        return;
++    }
++    if (!(w->Mot_attr & 0x8000)) {
++        w->Mot_frame = SEQ_FRAME(w->Seq.Frame);
++    } else {
++        w->Mot_frame = w->Seq_frame;
++    }
++    w->Mot_frame_old = w->Mot_frame_sav;
++    w->Mot_frame_sav = w->Mot_frame;
++    if (!(w->Mot_flag & 0x40000000)) {
++        RotMatrix(pEm->mat, &pEm->ang);
++        TransMatrix(pEm->mat, &pEm->pos);
++        ScaleMatrix(pEm->mat, &pEm->scale);
++    }
++    w->Mot_flag &= ~0x04000000;
++    if ((w->Mot_attr & 0x40) && pEm->pXFlip == 0) {
++        w->Mot_attr &= ~0x40;
++    }
++}
++
++static int re4AnimHalfSkip(cModel* pEm)
++{
++    MOTION_INFO* b = pEm->pMotionB;
++    MOTION_INFO* ub = re4AnimHalfB(pEm);
++    Mtx* kept;
++    cParts* p;
++
++    if (!re4AnimHalfFar(pEm)) {
++        return 0;
++    }
++    // (Codex v2, 1) a motion set anew (MotionSetCore: 0x04000000 until its MotionMoveCore) or a loop wrapped on the
++    // frame the pose was kept (MotionSequenceCtrl: Mot_state 1 / 2): in full
++    if ((pEm->Motion.Mot_flag & 0x04000000) || (pEm->Motion.Mot_state & 3) ||
++        (ub != 0 && ((ub->Mot_flag & 0x04000000) || (ub->Mot_state & 3)))) {
++        return 0;
++    }
++    kept = (Mtx*) re4_anim_half_get(pEm, pEm->Motion.pHermite_data, ub != 0 ? ub->pHermite_data : 0,
++                                    re4AnimHalfParts(pEm), pEm->guid, re4AnimHalfAt(&pEm->Motion), re4AnimHalfAt(ub),
++                                    pEm->Motion.Seq_frame, ub != 0 ? ub->Seq_frame : 0.0f, pEm->pList);
++    if (kept == 0) {
++        return 0;
++    }
++    for (p = pEm->pList; p != 0; p = p->pList) {
++        PSMTXCopy(*kept++, p->l_mat);
++    }
++    re4AnimHalfFrames(pEm, &pEm->Motion);
++    MotionSequenceCtrl(&pEm->Motion);
++    pEm->Motion.Mot_attr &= ~0x2000;
++    if (b != 0) {
++        b->Mot_flag |= 0x08000000;
++        if (!(b->Mot_flag & 0x80000000)) {
++            if (b->Brate != 0.0f) {
++                re4AnimHalfFrames(pEm, b);
++            }
++        } else {
++            pEm->Motion.Mot_attr |= 0x2000;
++            re4AnimHalfFrames(pEm, b);
++        }
++        MotionSequenceCtrl(b);
++    }
++    pEm->partsWorldCalc();
++    pEm->ang.y = LIMIT_ANGLE(pEm->ang.y);
++    return 1;
++}
++
++static void re4AnimHalfKeep(cModel* pEm)
++{
++    MOTION_INFO* ub = re4AnimHalfB(pEm);
++    Mtx* kept;
++    cParts* p;
++
++    if (!re4AnimHalfFar(pEm)) {
++        return;
++    }
++    // (Codex v2) the frames the pose was sampled at, the sequences' positions after this frame (the next frame must
++    // find them untouched: no seek), the parts list (a skeleton rebuilt by initJoint is another)
++    kept = (Mtx*) re4_anim_half_put(pEm, pEm->Motion.pHermite_data, ub != 0 ? ub->pHermite_data : 0,
++                                    re4AnimHalfParts(pEm), pEm->guid, (float) pEm->Motion.Mot_frame,
++                                    ub != 0 ? (float) ub->Mot_frame : 0.0f, pEm->Motion.Seq_frame,
++                                    ub != 0 ? ub->Seq_frame : 0.0f, pEm->pList);
++    if (kept == 0) {
++        return;
++    }
++    for (p = pEm->pList; p != 0; p = p->pList) {
++        PSMTXCopy(p->l_mat, *kept++);
++    }
++}

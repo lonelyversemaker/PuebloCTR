@@ -1,0 +1,67 @@
+# Filter03Render (the glow by the frame's alpha): no copies of the frame and no quads of them where the renderer
+# leaves such draws out (the 3DS) - the game made and sent them (10 runs of copy records, 7 draws a picture).
+# RE4_FLT03_SKIP: 1 the 3DS's default, 0 as before. The GX state around is set as before; a function at the end.
+diff -ruN a/src/game/filter03.cpp b/src/game/filter03.cpp
+--- a/src/game/filter03.cpp	2026-12-06 01:38:59.531599824 +0900
++++ b/src/game/filter03.cpp	2026-12-06 01:39:01.353183974 +0900
+@@ -31,7 +31,7 @@
+ 
+ static const f32 level_tbl3[32] = { 0.008f, 0.008f, 0.008f, 0.008f, 0.008f, 0.016f, 0.008f, 0.016f };
+ 
+-void Filter03Render();
++void Filter03Render(); static int re4Flt03Skip(void); static int re4_flt03_last;  /* port (patch 0397): the end of the file */
+ void Filter03GetEFB(int div, int div2);
+ void Filter03GXDraw(f32 x, f32 y, f32 z, f32 u, f32 v, u8 r, u8 g, u8 b, u8 a, f32 s, int div, int fmt);
+ static void Filter03DrawBuffer();
+@@ -103,7 +103,7 @@
+ {
+     GXRenderModeObj* rm = &Rmode;
+     static u8 vfilter[7] __attribute__((aligned(32))) = { 32, 0, 0, 0, 0, 0, 32 };
+-
++    if (re4Flt03Skip() && !re4_flt03_last) { return; }  /* port (patch 0397): no copy for draws the 3DS renderer leaves out - but the last */
+     GXSetCopyFilter(0, rm->sample_pattern, 0, vfilter);
+     GXSetTexCopySrc(0, 0, SCR_W / div, SCR_H / div);
+     GXSetTexCopyDst((SCR_W >> 1) / div2, (SCR_H >> 1) / div2, 0x27, 1);
+@@ -139,7 +139,7 @@
+ void Filter03GXDraw(f32 x, f32 y, f32 z, f32 u, f32 v, u8 r, u8 g, u8 b, u8 a, f32 s, int div, int fmt)
+ {
+     GXTexObj tex;
+-
++    if (re4Flt03Skip()) { return; }  /* port (patch 0397): a quad of the copy alone - left out by the 3DS renderer */
+     GXInitTexObj(&tex, filter03_buff, (SCR_W >> 1) / div, (SCR_H >> 1) / div, fmt, 0, 0, 0);
+     GXInitTexObjLOD(&tex, 1, 1, 0.0f, 0.0f, 0.0f, 0, 0, 0);
+     GXLoadTexObj(&tex, 0);
+@@ -282,7 +282,7 @@
+         }
+     }
+     GXSetBlendMode(1, 1, 1, 0);
+-    Filter03GetEFB(4, 4);
++    re4_flt03_last = 1; Filter03GetEFB(4, 4); re4_flt03_last = 0;  /* port (patch 0397): the last copy made as before */
+     GXSetColorUpdate(1);
+     GXSetAlphaUpdate(0);
+     SetScissorState();
+@@ -292,3 +292,24 @@
+ }
+ 
+ asm(".section .sdata,\"aw\"\n\t.balign 32\n\t.text");
++
++/* port (patch 0397, 2026-12-06): the glow's copies of the frame and its quads of them are not made where the renderer
++   leaves such draws out (the 3DS: a draw whose only map is an EFB copy). RE4_FLT03_SKIP: 1 (the 3DS's default), 0 as
++   before (the default elsewhere). The GX state around them is set as before, and the last copy (before the final
++   quad) is made as before: the scratch buffer is shared (TmpBuf.cpp) and a copy to it ends the life of the water's
++   capture there for the renderer, evicts the decoder's memo of it and leaves the BP copy registers - all as they
++   were after the last of Filter03's copies (Codex review, docs/reviews/2026-12-06-codex-table18-review.md). */
++#include <stdlib.h>
++static int re4Flt03Skip(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char* e = getenv("RE4_FLT03_SKIP");
++#if defined(__3DS__)
++        on = e ? atoi(e) : 1;
++#else
++        on = e ? atoi(e) : 0;
++#endif
++    }
++    return on;
++}

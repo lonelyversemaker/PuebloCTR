@@ -38,7 +38,9 @@ everything the port needs from images of your discs.
 
 - **Gyro aiming**: while you hold R to aim (or L to ready the knife), turning the console moves the aim too - fine adjustments without the
   Circle Pad. On by default at 2x; on the settings screen it is turned off, or its strength set apart for left / right
-  and up / down (1x to 4x).
+  and up / down (1x to 4x). The console learns its "standing still" point by itself whenever it lies still for a few
+  seconds (for example on a table) and remembers it; if the aim ever creeps to one side, put the console down for a
+  few seconds while in the game.
 - **The whole bottom screen is used** during play:
   - the health of both characters with live heartbeat lines, the ammo of the current weapon and the money;
   - a **navigable map** of the area: your position and direction, the current objective, typewriters and merchants,
@@ -319,7 +321,8 @@ SD card right after the game saves.
 
 Known so far:
 
-- **Speed**: about 25-30 frames per second, down to about 20 in the heaviest scenes (heavy rain, big fights).
+- **Speed**: mostly 28-30 frames per second; the heaviest moments (heavy rain, big fights) still drop to about 20 for a
+  second or so.
 - **Effects that read the picture back are missing**: some blur, depth of field and heat haze, part of the shadows.
   Bump mapping on some clothes is missing.
 - **A few small simplifications for speed**, hard to see on the small screen: Ashley's clothes follow her without
@@ -399,4 +402,4 @@ PuebloCTR's own work ([overlay/](overlay), [patches/](patches), [tools/](tools),
 CubeEvil4 has its own licence; the game's code it reconstructs belongs to its owners. Third-party parts:
 [THIRD-PARTY.md](THIRD-PARTY.md).
 
-This project is not affiliated with or endorsed by Nintendo, Capcom or CRI Middleware.
+This project is not affiliated with or endorsed by Nintendo, 

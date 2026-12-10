@@ -1,0 +1,24 @@
+# Port patch 0393 (2026-12-03): PullEsp tells runtime/potato.cpp the frame each effect sprite is made in
+# (re4_esp_born) - the sprites one effect call makes in one frame are one burst for RE4_FX_BURSTS (every second burst
+# of the fights effects not drawn). Lines do not move.
+diff -ruN a/src/game/esp.cpp b/src/game/esp.cpp
+--- a/src/game/esp.cpp	2026-12-03 23:23:59.612427343 +0900
++++ b/src/game/esp.cpp	2026-12-03 23:24:06.151321944 +0900
+@@ -91,7 +91,7 @@
+ // Allocates an effect of id `id`: runs its registered create (operator new picks a free slot),
+ // marks it live (m_Be_flg bit0), stores the id and bumps ActiveEspNum. Returns 1 on success;
+ // on a bad id or a full pool *out is the dummy esp (pDmyEsp) and 0 is returned.
+-int PullEsp(cEsp** ppEsp, int id)
++extern "C" void re4_esp_born(cEsp* esp); /* port: runtime/potato.cpp (patch 0393) */ int PullEsp(cEsp** ppEsp, int id)
+ {
+     cEspSystem* sys = g_pEspSys;
+     EspCreateFunc create = EspCreateTbl[id];
+@@ -109,7 +109,7 @@
+         esp->m_Be_flg |= 1;
+         ret = 1;
+         sys->ActiveEspNum++;
+-        (*ppEsp)->m_Id = id;
++        (*ppEsp)->m_Id = id; re4_esp_born(*ppEsp);  /* port (0393): the frame a sprite is made in */
+     } else {
+         pLog->warn(6, 0, "ESP : ESP work full!!");
+     }

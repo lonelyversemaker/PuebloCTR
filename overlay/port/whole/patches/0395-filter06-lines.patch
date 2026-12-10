@@ -1,0 +1,83 @@
+# Filter06Render (the dust / snow / rain lines around the camera): its lines as line records of the port
+# (re4_gx_put_lines) instead of a GXBegin with the vertices through the FIFO window - 0.6 ms of the GX thread a picture
+# in the fight (600 segments). RE4_F06_LINES=0: as before. The same lines; a function at the end of the file.
+diff -ruN a/src/game/filter06.cpp b/src/game/filter06.cpp
+--- a/src/game/filter06.cpp	2026-12-06 00:16:00.685133199 +0900
++++ b/src/game/filter06.cpp	2026-12-06 00:16:00.892321640 +0900
+@@ -48,7 +48,7 @@
+     u8 pad_45[3];
+ };
+ 
+-void Filter06Render();
++void Filter06Render(); static int re4F06Lines(f32 scale);  /* port (patch 0395): the end of the file */
+ 
+ Filter06Work flt06;
+ static Vec cam_vec_LR;
+@@ -284,7 +284,7 @@
+     GXSetVtxAttrFmt(0, 0xB, 1, 5, 0);
+     GXEnableTexOffsets(0, 0, 1);
+     p = flt06.p;
+-    scale = flt06.scale; GXBegin(0xA8, 0, (u16) (flt06.num * 2));  /* port: one GXBegin for all the lines (2 vertices a segment) */
++    scale = flt06.scale; if (re4F06Lines(scale)) { GXEnableTexOffsets(0, 0, 0); return; } GXBegin(0xA8, 0, (u16) (flt06.num * 2));  /* port: one GXBegin for all the lines (2 vertices a segment); (patch 0395) or line records */
+     for (i = 0; i < flt06.num; i++, p++) {
+         /* port: GXBegin(0xA8, 0, 2) once above for all the particles: one draw, not one a particle */
+         GXPosition3f32(p->m_Pos.x, p->m_Pos.y, p->m_Pos.z);
+@@ -295,3 +295,58 @@
+     GXEnableTexOffsets(0, 0, 0);
+ }
+ asm(".section .sdata; .balign 32");
++
++/* port (patch 0395, 2026-12-05): the dust's lines as the port's line records (re4_gx_put_lines, runtime/gx_fifo.cpp) -
++   the same vertices (two a particle: its position in a quarter of the colour and alpha, the end of its streak in the
++   whole), no vertex bytes through the FIFO. RE4_F06_LINES=0: the GXBegin as before. RE4_F06_THIN (1 by default,
++   the user's eye 2026-12-06; 0 off): every second particle not drawn, the others with twice the alpha (to 255). */
++#include <stdlib.h>
++#include <string.h>
++extern "C" void re4_gx_put_lines(const unsigned int* words);
++extern "C" void __GXSetDirtyState(void); /* the SDK (GXGeometry.c): what GXBegin sends first */
++static int re4F06Lines(f32 scale)
++{
++    static int on = -1, thin;
++    static unsigned int w[1 + 8 * 1024];
++    cParticle06* p = flt06.p;
++    u32 left = flt06.num;
++    const unsigned int c0 = (unsigned int) (flt06.cur[0] >> 2) << 24 | (unsigned int) (flt06.cur[1] >> 2) << 16 |
++                            (unsigned int) (flt06.cur[2] >> 2) << 8;
++    const unsigned int c1 = (unsigned int) flt06.cur[0] << 24 | (unsigned int) flt06.cur[1] << 16 |
++                            (unsigned int) flt06.cur[2] << 8;
++
++    if (on < 0) {
++        const char* e = getenv("RE4_F06_LINES");
++        on = e ? atoi(e) : 1;
++        e = getenv("RE4_F06_THIN");
++        thin = e ? atoi(e) : 1;
++    }
++    if (!on || left == 0 || left > (thin ? 2048u : 1024u)) { /* one record (1024 segments at most) is one draw, as the GXBegin; more - that way */
++        return 0;
++    }
++    __GXSetDirtyState();
++    {
++        const u32 n = left;
++        u32 i, made = 0;
++        for (i = 0; i < n; i++, p++) {
++            unsigned int* q;
++            unsigned int a = p->m_Alpha;
++            if (thin) {
++                if (i & 1) {
++                    continue;
++                }
++                a = a > 127 ? 255 : 2 * a;
++            }
++            q = &w[1 + 8 * made];
++            const f32 ends[6] = { p->m_Pos.x, p->m_Pos.y, p->m_Pos.z, p->m_Spd.x * scale + p->m_Pos.x,
++                                  p->m_Spd.y * scale + p->m_Pos.y, p->m_Spd.z * scale + p->m_Pos.z };
++            memcpy(q, ends, 24);
++            q[6] = c0 | (a >> 2);
++            q[7] = c1 | a;
++            made++;
++        }
++        w[0] = made;
++        re4_gx_put_lines(w);
++    }
++    return 1;
++}

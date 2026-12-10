@@ -76,7 +76,7 @@ const char* const kDefaults[] = {
     "RE4_3DS_GX=1",
     "RE4_DEBUG_HUD=0",
     "RE4_3DS_DSPTHREAD=1",
-    "RE4_3DS_DSPTHREAD_CORE=1",
+    "RE4_3DS_DSPTHREAD_CORE=3",  // (stage315) was 1; the DSP worker on core 3, priority 0x30 (stage310)
     "RE4_DSP_BEHIND=1",
     // (2026-11-26) the sound: the stream's ARAM writes through the DSP lists' queue (the game does not wait for the DSP
     // thread at a refill), the streams' file kept open, a new stream read ahead from its start (runtime/dsp.cpp, dvd.cpp);
@@ -95,6 +95,15 @@ const char* const kDefaults[] = {
     "RE4_3DS_LOG=0",
     "RE4_3DS_CHECKS=2",  // (R3) the start's checks with their warnings (the other builds: the end only)
     "RE4_3DS_GPUBUSY=0",  // (2026-11-18) the GPU's busy sampler: 1000 wake-ups a second on core 1, for the log only
+    // (stage315, 2026-12-09 night) the "best" candidate: heads with s16 normals by the jobs (stage312), the stretch's
+    // map fix + ring 100 ms + the integer cubic (stage310), core 1's share 30 % (the DSP worker on core 3 above),
+    // the skinning jobs at the draws always. pueblo.cfg overrides each (old: 0, 0, 60, 0, DSPTHREAD_CORE 1, 50, 3)
+    "RE4_3DS_HEADFMT=1",
+    "RE4_3DS_STRETCH_MAP=1",
+    "RE4_3DS_AUDIO_TARGET=100",
+    "RE4_DSP_CUBIC_INT=1",
+    "RE4_3DS_AUDIO_CORE1=30",
+    "RE4_SKIN_LAZY=1",
     0,
 };
 #else
@@ -128,7 +137,7 @@ const char* const kDefaults[] = {
     // in step on core 2 (r101-3ds-behind4.log vs axparts1); behind on core 2 the GX thread lost its idle (behind2/3).
     // RE4_DSP_BEHIND=0, RE4_3DS_DSPTHREAD_CORE=2: as before (r101-3ds-dspcore2.log)
     "RE4_3DS_DSPTHREAD=1",
-    "RE4_3DS_DSPTHREAD_CORE=1",
+    "RE4_3DS_DSPTHREAD_CORE=3",  // (stage315) was 1; the DSP worker on core 3, priority 0x30 (stage310)
     "RE4_DSP_BEHIND=1",
     // (2026-11-26) the sound: the stream's ARAM writes through the DSP lists' queue (the game does not wait for the DSP
     // thread at a refill), the streams' file kept open, a new stream read ahead from its start (runtime/dsp.cpp, dvd.cpp);
@@ -136,6 +145,15 @@ const char* const kDefaults[] = {
     "RE4_SND_ARAMQ=1",
     "RE4_DVD_STRPIN=1",
     "RE4_DVD_STRHINT=3",
+    // (stage315, 2026-12-09 night) the "best" candidate: heads with s16 normals by the jobs (stage312), the stretch's
+    // map fix + ring 100 ms + the integer cubic (stage310), core 1's share 30 % (the DSP worker on core 3 above),
+    // the skinning jobs at the draws always. pueblo.cfg overrides each (old: 0, 0, 60, 0, DSPTHREAD_CORE 1, 50, 3)
+    "RE4_3DS_HEADFMT=1",
+    "RE4_3DS_STRETCH_MAP=1",
+    "RE4_3DS_AUDIO_TARGET=100",
+    "RE4_DSP_CUBIC_INT=1",
+    "RE4_3DS_AUDIO_CORE1=30",
+    "RE4_SKIN_LAZY=1",
     0,
 };
 #endif  // RE4_3DS_RELEASE
@@ -164,11 +182,18 @@ void setting(const char* line)
 const size_t kLogFlushBytes = 256 << 10;
 u64 gLogFlushTicks;
 
+// (stage291) the end joins the thread (re4_3ds_log_quit): a detached one woke with its stack freed (dump 65)
+int gLogQuit;
+Thread gLogThread;
+
 void logWriter(void*)
 {
     u64 last = svcGetSystemTick();
-    for (;;) {
+    while (!__atomic_load_n(&gLogQuit, __ATOMIC_ACQUIRE)) {
         svcSleepThread(250000000LL);
+        if (__atomic_load_n(&gLogQuit, __ATOMIC_ACQUIRE)) {
+            break;
+        }
         if (svcGetSystemTick() - last >= gLogFlushTicks || re4_log_file_pending() >= kLogFlushBytes) {
             re4_log_file_drain();
             last = svcGetSystemTick();
@@ -186,11 +211,12 @@ void startLogWriter()
     const int seconds = flush ? atoi(flush) : 0;
     gLogFlushTicks = seconds > 0 ? (u64) seconds * SYSCLOCK_ARM11 : 0;
     int core = 1;
-    Thread t = threadCreate(logWriter, nullptr, 16 * 1024, 0x30, 1, true);
+    Thread t = threadCreate(logWriter, nullptr, 16 * 1024, 0x30, 1, false);  // (stage291) joinable
     if (!t) {
         core = 0;
-        t = threadCreate(logWriter, nullptr, 16 * 1024, 0x3F, 0, true);
+        t = threadCreate(logWriter, nullptr, 16 * 1024, 0x3F, 0, false);
     }
+    gLogThread = t;
     if (t) {
         re4_log_file_defer(1);
         if (seconds > 0) {
@@ -201,6 +227,27 @@ void startLogWriter()
         }
     }
 }
+
+}  // namespace
+
+// (stage291) the end (system_3ds.cpp re4_3ds_finish): the log writer stops and is joined before the app frees memory;
+// the lines still deferred are drained by the caller
+extern "C" void re4_3ds_log_quit(void)
+{
+    if (!gLogThread) {
+        return;
+    }
+    const Handle h = threadGetHandle(gLogThread);  // (v3, Codex 2: libctru's join returns at the thread's own
+    __atomic_store_n(&gLogQuit, 1, __ATOMIC_RELEASE);  // 'finished' flag, before its last writes and svcExitThread)
+    // no time limit: a drain in progress may take > 1 s on the SD card (a cluster's allocation, 1.2 s seen), and
+    // freeing the memory under a live thread is the very abort
+    threadJoin(gLogThread, U64_MAX);
+    svcWaitSynchronization(h, U64_MAX);  // the kernel's thread really ended: only then its stack may go
+    threadFree(gLogThread);
+    gLogThread = nullptr;
+}
+
+namespace {
 
 const char kSettings[] = "sdmc:/3ds/pueblo/pueblo.cfg";
 bool gSettingsFile;
@@ -377,10 +424,16 @@ static void aheadWake(void)
     LightEvent_Signal(&gAheadEvent);
 }
 
+static Thread gAheadThread;  // (stage325) joinable: re4_3ds_ahead_stop
+static volatile int gAheadQuit;
+
 static void aheadReader(void*)
 {
     for (;;) {
         LightEvent_Wait(&gAheadEvent);
+        if (__atomic_load_n(&gAheadQuit, __ATOMIC_ACQUIRE)) {  // (stage325) the end
+            return;
+        }
         re4_dvd_ahead_work();
     }
 }
@@ -388,11 +441,41 @@ static void aheadReader(void*)
 static void startAheadReader()
 {
     LightEvent_Init(&gAheadEvent, RESET_ONESHOT);
-    if (threadCreate(aheadReader, nullptr, 32 * 1024, 0x30, 1, true)) {
+    gAheadThread = threadCreate(aheadReader, nullptr, 32 * 1024, 0x30, 1, false);  // (stage325) joinable
+    if (gAheadThread) {
         re4_dvd_ahead_start(aheadWake);
     } else {
         re4_log("3ds: no thread on core 1 for the stream read-ahead: the game's thread reads as before");
     }
+}
+
+extern "C" void* re4_dvd_weapon_arena_off(unsigned* size);  // runtime/dvd.cpp
+extern "C" void re4_dvd_weapon_stop(void);  // runtime/dvd.cpp (stage325)
+
+// (stage325) The end of the app (system_3ds.cpp re4_3ds_finish): the stream read-ahead thread ends before the app's
+// files and memory go. The weapon files' filling stopped first (the flag only: a piece being read ends, no more; the
+// room's state is forgotten after the join), then the thread woken with the stop flag finishes the stream blocks it has and returns; its kernel end is
+// waited for (no time limit: SD reads are finite), then its Thread freed. A bad handle: kept.
+extern "C" void re4_3ds_ahead_stop(void)
+{
+    if (!gAheadThread) {
+        return;
+    }
+    const u64 t0 = svcGetSystemTick();
+    re4_dvd_weapon_stop();  // (v3, Codex: arena_off clears the reader's file under it) no more pieces
+    const Handle h = threadGetHandle(gAheadThread);
+    __atomic_store_n(&gAheadQuit, 1, __ATOMIC_RELEASE);
+    __dmb();
+    LightEvent_Signal(&gAheadEvent);
+    const bool ended = svcWaitSynchronization(h, U64_MAX) == 0;
+    if (ended) {
+        threadFree(gAheadThread);
+        gAheadThread = nullptr;
+        unsigned room = 0;
+        re4_dvd_weapon_arena_off(&room);  // the reader gone: the weapon files' state forgotten
+    }
+    re4_log("3ds: the end: the stream read-ahead joined %d, %.1f ms (stage325)", ended ? 1 : 0,
+            (svcGetSystemTick() - t0) / (double) CPU_TICKS_PER_MSEC);
 }
 
 int main(void)

@@ -381,3 +381,154 @@ extern "C" int re4_occ_sphere(const float* pos, float radius, const float (*view
     return 0;
 #endif
 }
+
+// RE4_ANIMHALF=D (game units from Leon; unset or 0: off): an enemy farther than D takes its pose every other frame
+// (game/motion.cpp, patch 0325 re4AnimHalfSkip/Keep). MotionMove keeps the parts' local matrices on the frame before
+// an off one; on the off one the root and the motions' frames move as always and the kept matrices stand in for the
+// keys, the blends and IK. Which frames: the game frame's parity and the model's address (half the far ones a frame).
+// A slot per model; good for the frame right after it was kept, for the same motions and parts.
+namespace {
+
+struct AnimSlot {
+    const void* model;  // 0: free
+    const void* keys[2];
+    unsigned parts, room, frame;  // room: the matrices' space
+    unsigned id;                  // (Codex 1) the work's guid: a new enemy at the same address is another
+    float at[2];                  // (Codex 1) the motions' frames the pose was taken at
+    float seq[2];                 // (Codex v2, 1) the sequences' positions after the kept frame: unchanged = no seek
+    const void* list;             // (Codex v2, 1) the parts list: initJoint makes another
+    float (*mats)[3][4];
+};
+
+const unsigned kAnimSlots = 64;
+AnimSlot gAnim[kAnimSlots];
+float gAnimD2 = -1.0f;
+unsigned gAnimFrame;
+unsigned long gAnimFar, gAnimKept, gAnimTaken, gAnimWhy[6];
+
+void animFrame(unsigned f)
+{
+    gAnimFrame = f;
+    if (f && f % 300 == 0) {
+        const double n = 300.0;
+        re4_log("anim half (per frame, 300 frames): %.1f far calls, %.1f poses kept, %.1f taken from the frame before",
+                gAnimFar / n, gAnimKept / n, gAnimTaken / n);
+        re4_log("anim half why (per frame, calls of the far test, kindid 0): near %.1f, no motion %.1f, blending "
+                "(Hokan_cnt) %.1f, a motion camera or an event %.1f, no parts %.1f, far %.1f", gAnimWhy[0] / n, gAnimWhy[1] / n,
+                gAnimWhy[2] / n, gAnimWhy[3] / n, gAnimWhy[4] / n, gAnimWhy[5] / n);
+        memset(gAnimWhy, 0, sizeof gAnimWhy);
+        gAnimFar = gAnimKept = gAnimTaken = 0;
+    }
+}
+
+bool animOff(const void* m, unsigned f)  // on frame f, m takes the pose kept on f - 1
+{
+    return (((uint32_t) (uintptr_t) m * 0x9E3779B1u >> 31) ^ f) & 1;
+}
+
+}  // namespace
+
+extern "C" float re4_anim_half_d2(void)
+{
+    if (gAnimD2 < 0.0f) {
+        const char* e = getenv("RE4_ANIMHALF");
+        const float d = e ? (float) atof(e) : 0.0f;
+        gAnimD2 = d > 0.0f ? d * d : 0.0f;
+        re4_log("anim half: enemies farther than %.0f from Leon take their pose every other frame%s (RE4_ANIMHALF)",
+                d, d > 0.0f ? "" : " - off");
+        if (d > 0.0f) {
+            re4_add_frame_hook(animFrame);
+        }
+    }
+    return gAnimD2;
+}
+
+extern "C" void re4_anim_half_why(int why)
+{
+    gAnimWhy[why]++;
+}
+
+// (Codex 1) a motion went on as usual from the kept pose: its frame moved on by at most 3 (no seek, restart or loop)
+static bool animOn(float kept, float now)
+{
+    const float d = now - kept;
+    return d >= 0.0f && d <= 3.0f;
+}
+
+extern "C" void* re4_anim_half_get(const void* m, const void* k0, const void* k1, unsigned parts, unsigned id, float f0,
+                                   float f1, float s0, float s1, const void* list)
+{
+    gAnimFar++;
+    if (!animOff(m, gAnimFrame)) {
+        return 0;
+    }
+    for (AnimSlot& s : gAnim) {
+        if (s.model == m) {
+            if (s.frame + 1 != gAnimFrame || s.keys[0] != k0 || s.keys[1] != k1 || s.parts != parts || s.id != id ||
+                !animOn(s.at[0], f0) || (k1 && !animOn(s.at[1], f1)) || s.seq[0] != s0 || s.seq[1] != s1 ||
+                s.list != list) {
+                return 0;
+            }
+            gAnimTaken++;
+            return s.mats;
+        }
+    }
+    return 0;
+}
+
+// (Codex v3) the model's skeleton is released (cModel::releaseJoint): its kept pose is no good any more
+extern "C" void re4_anim_half_forget(const void* m)
+{
+    for (AnimSlot& s : gAnim) {
+        if (s.model == m) {
+            s.model = 0;
+        }
+    }
+}
+
+extern "C" void* re4_anim_half_put(const void* m, const void* k0, const void* k1, unsigned parts, unsigned id, float f0,
+                                   float f1, float s0, float s1, const void* list)
+{
+    AnimSlot* s = 0;
+    AnimSlot* empty = 0;
+    AnimSlot* oldest = 0;
+    if (animOff(m, gAnimFrame) || !parts) {  // the next frame takes its own pose
+        return 0;
+    }
+    for (AnimSlot& t : gAnim) {
+        if (t.model == m) {
+            s = &t;
+            break;
+        }
+        if (!t.model) {
+            empty = empty ? empty : &t;
+        } else if (!oldest || t.frame < oldest->frame) {
+            oldest = &t;
+        }
+    }
+    if (!s) {
+        s = empty ? empty : oldest;
+    }
+    if (s->room < parts) {
+        free(s->mats);
+        s->mats = (float (*)[3][4]) malloc(parts * sizeof(*s->mats));
+        s->room = s->mats ? parts : 0;
+        if (!s->mats) {
+            s->model = 0;
+            return 0;
+        }
+    }
+    s->model = m;
+    s->keys[0] = k0;
+    s->keys[1] = k1;
+    s->parts = parts;
+    s->frame = gAnimFrame;
+    s->id = id;
+    s->at[0] = f0;
+    s->at[1] = f1;
+    s->seq[0] = s0;
+    s->seq[1] = s1;
+    s->list = list;
+    gAnimKept++;
+    return s->mats;
+}

@@ -812,9 +812,66 @@ static int exitMode()
     return v && *v ? atoi(v) : 2;
 }
 
+#ifndef RE4_3DS_RELEASE
+// (stage256) RE4_RUNNER=/3ds/pueblo-runner.3dsx: the 3dsx Luma's loader starts after this one (hb:ldr, as the
+// Homebrew Launcher's Rosalina loader does; the target goes back to /boot.3dsx after each start)
+static const char* runnerPath()
+{
+    const char* v = getenv("RE4_RUNNER");
+    return v && *v == '/' ? v : nullptr;
+}
+
+static bool runnerNext(const char* path)
+{
+    Handle h = 0;
+    if (R_FAILED(svcConnectToPort(&h, "hb:ldr"))) {
+        return false;
+    }
+    static char argv[0x400];
+    memset(argv, 0, sizeof(argv));
+    const u32 one = 1;
+    memcpy(argv, &one, 4);
+    snprintf(argv + 4, sizeof(argv) - 4, "sdmc:%s", path);
+    const size_t pathLen = strlen(path) + 1;
+    u32* cmd = getThreadCommandBuffer();
+    cmd[0] = IPC_MakeHeader(2, 0, 2);  // SetTarget
+    cmd[1] = IPC_Desc_StaticBuffer(pathLen, 0);
+    cmd[2] = (u32) path;
+    Result rc = svcSendSyncRequest(h);
+    if (R_SUCCEEDED(rc)) {
+        rc = (Result) cmd[1];
+    }
+    if (R_SUCCEEDED(rc)) {
+        cmd = getThreadCommandBuffer();
+        cmd[0] = IPC_MakeHeader(3, 0, 2);  // SetArgv
+        cmd[1] = IPC_Desc_StaticBuffer(sizeof(argv), 1);
+        cmd[2] = (u32) argv;
+        rc = svcSendSyncRequest(h);
+        if (R_SUCCEEDED(rc)) {
+            rc = (Result) cmd[1];
+        }
+    }
+    svcCloseHandle(h);
+    return R_SUCCEEDED(rc);
+}
+#endif
+
+#ifndef RE4_3DS_RELEASE
+extern "C" void re4_3ds_shot_stop(void);  // gx_3ds.cpp (stage257): the writer of RE4_3DS_SHOTS ends
+#endif
+
+extern "C" void re4_3ds_log_quit(void);  // (stage291) main_3ds.cpp
+extern "C" void re4_3ds_dsp_thread_stop(void);  // (stage325) audio_3ds.cpp
+extern "C" void re4_3ds_ahead_stop(void);  // (stage325) main_3ds.cpp
+
 extern "C" void re4_3ds_finish(int code)
 {
     re4_gxq_park(1);  // (R1) the GX thread and the GPU done before the process ends (the release ends at once)
+#ifndef RE4_3DS_RELEASE
+    re4_3ds_shot_stop();
+#endif
+    re4_3ds_dsp_thread_stop();  // (stage325) the DSP lists' worker ended before the sound's buffers go
+    re4_3ds_ahead_stop();  // (stage325) the stream read-ahead ended before the files go
     re4_3ds_audio_stop();
     re4_3ds_hud_stop();
     report("all frames", gAll);
@@ -825,6 +882,11 @@ extern "C" void re4_3ds_finish(int code)
     re4_log("3ds: the run ended (code %d)", code);
     re4_log_file_drain();
 #ifndef RE4_3DS_RELEASE
+    const char* runner = runnerPath();  // (stage256) the runner: no wait
+    if (runner) {
+        const char* id = getenv("RE4_RUNNER_RUN");  // the runner's job (pueblo.cfg from the Mac): the log is this run's
+        re4_log("3ds: the run ended, back to the runner %s (RE4_RUNNER), run %s", runner, id && *id ? id : "-");
+    } else {
     printf("\nrun ended (code %d), log: sdmc:/3ds/pueblo/pueblo.log\npress START to exit\n", code);
     while (aptMainLoop()) {
         hidScanInput();
@@ -833,12 +895,14 @@ extern "C" void re4_3ds_finish(int code)
         }
         gspWaitForVBlank();
     }
+    }
 #endif  // (R1: the release ends at once)
     const int mode = exitMode();  // (R1b)
     re4_log("3ds: the end, mode %d (RE4_3DS_EXITMODE)", mode);
     if (mode >= 2) {
         re4_gxq_quit(mode >= 3);
     }
+    re4_3ds_log_quit();  // (stage291) the log writer joined: its stack is freed with the app's memory
     re4_log_file_drain();
     re4_log_file_trim();  // (R1c) the last touch of the log: a line after it makes the file's room again (seconds)
     if (mode == 1) {
@@ -846,4 +910,9 @@ extern "C" void re4_3ds_finish(int code)
     } else if (mode >= 2) {
         gfxExit();
     }
+#ifndef RE4_3DS_RELEASE
+    if (runner) {
+        runnerNext(runner);  // (stage256) the log is closed: a failure ends in the Homebrew Launcher, as before
+    }
+#endif
 }

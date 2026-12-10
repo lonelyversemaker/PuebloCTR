@@ -1,0 +1,145 @@
+# Port patch 0407 (2026-12-08): a spot lamp whose cone misses the whole model (the game's cull sphere) is not
+# loaded - it gives that model no light (GX_SP_COS); fewer lamp loops on the GPU and light loads on the GX thread.
+# Room objects only: their padded sphere is taken to enclose what is drawn (console: pictures identical); spots
+# kept unless k0 > 0 and k1, k2 >= 0. RE4_3DS_SPOTCUT: 1 (default), 0 as before (a literal 0 only).
+--- a/src/game/trans_lit.cpp
++++ b/src/game/trans_lit.cpp
+@@ -40,7 +40,7 @@
+     }
+ 
+ static GXLightObj lightObjBlack;
+-Vec obj_pos; extern int re4_lit_deadpos; int re4LitDeadposInit(); extern int re4_far_sun; int re4FarSunInit();  /* port (patch 0342): the switch at the end of the file */
++Vec obj_pos; extern int re4_spot_cut; int re4SpotCutInit(); int re4SpotMiss(cModel* m, const GXLightObj* o, int* st, Vec* c, f32* r); extern int re4_lit_deadpos; int re4LitDeadposInit(); extern int re4_far_sun; int re4FarSunInit();  /* port (patch 0342): the switch at the end of the file */
+ int obj_flag;
+ f32 obj_size;
+ const GXColor colZero = {0, 0, 0, 0};
+@@ -82,7 +82,7 @@
+     } else {
+         obj_flag = 1;
+     }
+-    const int re4FarSun = pMod->kindid == 2 && (re4_far_sun < 0 ? re4FarSunInit() : re4_far_sun) > 0 && -(pG->Camera.v_mat[2][0] * obj_pos.x + pG->Camera.v_mat[2][1] * obj_pos.y + pG->Camera.v_mat[2][2] * obj_pos.z + pG->Camera.v_mat[2][3]) >= (f32) re4_far_sun; mask = 0;  /* port (patch 0403): a far room object - sun and ambient only */
++    const int re4FarSun = pMod->kindid == 2 && (re4_far_sun < 0 ? re4FarSunInit() : re4_far_sun) > 0 && -(pG->Camera.v_mat[2][0] * obj_pos.x + pG->Camera.v_mat[2][1] * obj_pos.y + pG->Camera.v_mat[2][2] * obj_pos.z + pG->Camera.v_mat[2][3]) >= (f32) re4_far_sun; mask = 0; int re4SpSt = 0; Vec re4SpC; f32 re4SpR = 0.0f;  /* port (patch 0407) */  /* port (patch 0403): a far room object - sun and ambient only */
+     amb.a = amb.b = amb.g = amb.r = 0;
+     for (i = 0; i < n; i++) {
+         cLight* l = list[i];
+@@ -105,7 +105,7 @@
+             memclr_asm(l, 0x154);
+         }
+         funcLightParam[l->Type](l, &lobj[i]);
+-        GXLoadLightObjImm(&lobj[i], 1 << i);
++        if ((l->Type == 3 || l->Type == 6) && (re4_spot_cut < 0 ? re4SpotCutInit() : re4_spot_cut) && re4SpotMiss(pMod, &lobj[i], &re4SpSt, &re4SpC, &re4SpR)) { mask &= ~(1u << i); continue; }  /* port (patch 0407) */ GXLoadLightObjImm(&lobj[i], 1 << i);
+     }
+     if (mask == 0) {
+         GXLoadLightObjImm(&lightObjBlack, 1);
+@@ -634,4 +634,111 @@
+     re4_log("far room light (patch 0403, RE4_3DS_FARSUN %d): %s", re4_far_sun,
+             re4_far_sun ? "room objects that far or farther - sun and ambient only" : "far-room filter off");
+     return re4_far_sun;
++}
++/* PORT (patch 0407, 2026-12-08): a spot lamp whose cone misses the whole model is not loaded. A spot (types 3 / 6:
++ * GXInitLightSpot with GX_SP_COS, attenuation a0 + a1 cos = (cos - cos cutoff) / (1 - cos cutoff), nothing outside
++ * the cone) gives no light to a model whose geometry lies wholly outside its cone; such a lamp still cost the GX
++ * thread its load and the GPU a lamp loop for every vertex. The lamp's camera-space position and direction and its
++ * a0 / a1 are read back from the GX light object the game has just set. RE4_3DS_SPOTCUT: 1 room objects (kindid 2)
++ * only (default), 0 as before.
++ * Room objects: the game's own whole-model cull sphere (trans.cpp ModelTrans: LIGHT_POS - the model itself for
++ * PartsNo 0, part 0 for PartsNo 1, plus its matrix times LightInfo.Offset - and |LightInfo.Size| times the larger of
++ * the model's and the part matrix's scale, x 1.25); be_flag 0x1000, a part past the first or a missing part: no
++ * sphere, every lamp stays. v2: the radius x 1.25, the cutoff for a direction longer than one, spots kept unless the
++ * distance terms are positive and finite. v3: the part matrix's scale, 2 mm + 1e-4 x the distance for rounding.
++ * Other models (characters, items) keep every lamp: the game's sphere is a lighting volume, not a bound of their
++ * pose; a bound of the current pose (v4) cut no more frame time on the console than room objects alone.
++ * stage297 / stage298 (stage298_spotcut_patch.py). */
++extern "C" void GXGetLightAttnA(const GXLightObj* lt_obj, f32* a0, f32* a1, f32* a2);
++extern "C" void GXGetLightPos(const GXLightObj* lt_obj, f32* x, f32* y, f32* z);
++extern "C" void GXGetLightDir(const GXLightObj* lt_obj, f32* nx, f32* ny, f32* nz);
++extern "C" void GXGetLightAttnK(const GXLightObj* lt_obj, f32* k0, f32* k1, f32* k2);
++int re4_spot_cut = -1;
++
++int re4SpotCutInit()
++{
++    const char* v = getenv("RE4_3DS_SPOTCUT");
++    while (v && (*v == ' ' || *v == '\t')) {
++        v++;
++    }
++    /* only a literal 0 turns it off (v5, Codex P3: atoi would read any text as 0) */
++    int off = v && v[0] == '0';
++    for (const char* t = off ? v + 1 : v; off && *t; t++) {
++        off = *t == ' ' || *t == '\t' || *t == '\r' || *t == '\n';  // (only spaces may follow the 0)
++    }
++    re4_spot_cut = !off;
++    re4_log("spot lamps whose cone misses the model left out (patch 0407 v5, RE4_3DS_SPOTCUT %d): %s", re4_spot_cut,
++            re4_spot_cut ? "room objects" : "off");
++    return re4_spot_cut;
+ }
++
++/* 1: the spot lamp o lights nothing in the sphere (camera-space centre c, radius r) */
++static int re4SpotCone(const GXLightObj* o, const Vec* c, f32 r)
++{
++    f32 a0, a1, a2;
++    GXGetLightAttnA(o, &a0, &a1, &a2);
++    if (a2 != 0.0f || !(a1 > 0.0f)) {
++        return 0;  // (not the GX_SP_COS shape: keep)
++    }
++    f32 k0, k1, k2;
++    GXGetLightAttnK(o, &k0, &k1, &k2);
++    if (!(k0 > 0.0f && k1 >= 0.0f && k2 >= 0.0f && k0 < 1e30f && k1 < 1e30f && k2 < 1e30f && a0 > -1e30f && a1 < 1e30f)) {
++        return 0;  // (k0 must be positive, k1 / k2 non-negative and all finite: else the distance term could vanish or go negative)
++    }
++    f32 px, py, pz, nx, ny, nz;
++    GXGetLightPos(o, &px, &py, &pz);
++    GXGetLightDir(o, &nx, &ny, &nz);
++    const f32 vx = c->x - px, vy = c->y - py, vz = c->z - pz;
++    const f32 d2 = vx * vx + vy * vy + vz * vz;
++    const f32 rr = r + 2.0f + 1e-4f * sqrtf(c->x * c->x + c->y * c->y + c->z * c->z);  // (v3: camera-space rounding)
++    if (!(d2 > rr * rr)) {
++        return 0;  // (the lamp inside the sphere)
++    }
++    const f32 nn = nx * nx + ny * ny + nz * nz;
++    if (!(nn > 1e-12f)) {
++        return 0;
++    }
++    const f32 nl = sqrtf(nn);
++    /* the shader dots the normalised vertex-to-light vector with the stored -n; here the same cosine from the
++     * light-to-centre vector and n. For the normalised axis the cutoff cosine is (-a0 / a1) / |n| (Codex P2, first pass) */
++    const f32 cr = -a0 / a1 / nl;
++    if (!(cr > 0.0f && cr < 1.0f)) {
++        return 0;  // (a cone of 90 degrees or more, or none: keep)
++    }
++    const f32 d = sqrtf(d2);
++    const f32 cosA = (vx * nx + vy * ny + vz * nz) / (d * nl);
++    const f32 sh = rr / d;  // sin of the sphere's half angle
++    const f32 cosLim = cr * sqrtf(1.0f - sh * sh) - sqrtf(1.0f - cr * cr) * sh;  // cos(cutoff + half angle)
++    return cosA < cosLim - 0.01f;  // (a margin of at least 0.01 rad: the renderer's spot falloff near the edge)
++}
++
++/* st: 0 - not yet looked at for this model, 1 - c / r the game's sphere, 2 - none */
++int re4SpotMiss(cModel* m, const GXLightObj* o, int* st, Vec* c, f32* r)
++{
++    if (m->kindid != 2) {
++        return 0;  // (room objects only)
++    }
++    if (*st == 0) {
++        *st = 2;
++        if (!(m->be_flag & 0x1000) && m->LightInfo.PartsNo <= 1) {
++            const cCoord* part = m->LightInfo.PartsNo <= 0 ? (const cCoord*) m : (const cCoord*) m->getPartsPtr(0);
++            if (part) {
++                Vec w;
++                PSMTXMultVecSR(part->mat, &m->LightInfo.Offset, &w);
++                PSVECAdd(&w, &part->world, &w);
++                PSMTXMultVec(pG->Camera.v_mat, &w, c);
++                const Vec& z = m->LightInfo.Size;
++                const f32 ax = __builtin_fabsf(m->scale.x), ay = __builtin_fabsf(m->scale.y), az = __builtin_fabsf(m->scale.z);
++                f32 s = ax > ay ? ax : ay;
++                s = az > s ? az : s;
++                for (int k = 0; k < 3; k++) {  // (v3: a part-scale animation - the part matrix's own column lengths)
++                    const f32 q = sqrtf(part->mat[0][k] * part->mat[0][k] + part->mat[1][k] * part->mat[1][k] + part->mat[2][k] * part->mat[2][k]);
++                    s = q > s ? q : s;
++                }
++                *r = sqrtf(z.x * z.x + z.y * z.y + z.z * z.z) * s * 1.25f;  // (a margin: the game's sphere can underbound)
++                *st = 1;
++            }
++        }
++    }
++    return *st == 1 && re4SpotCone(o, c, *r);
++}

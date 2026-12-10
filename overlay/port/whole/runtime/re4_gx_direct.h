@@ -50,6 +50,11 @@ typedef struct Re4GxDirect {
     /* (stage 41) linear memory of the decoder's that draws of the picture now (or the one before) read: given back
      * through re4_gx_head_back once the GPU is past them; NULL: none */
     void (*later)(void* p);
+    /* (2026-12-05) a line record (re4_gx_fifo.h re4_gx_put_lines: `words`) drawn by the renderer itself, `d` the
+     * draw the decoder would hand over (its counts those of the record's vertices); 0: not taken - the decoder
+     * stages the vertices and draws. NULL: none */
+    int (*linesQuick)(const Re4GxDraw* d, const uint32_t* words, const uint32_t* bp, const uint32_t* xfMem,
+                      const uint32_t* xfReg);
 } Re4GxDirect;
 
 #define RE4_GX_DIRECT_KEPT (1u << 24)

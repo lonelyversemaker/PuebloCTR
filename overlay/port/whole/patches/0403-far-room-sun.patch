@@ -1,0 +1,56 @@
+# Port patch 0403 (2026-12-07): far room objects (kindid 2, RE4_3DS_FARSUN mm or farther along the view axis)
+# lit by the sun (type 5) and the ambient only - their local lamps left out in LightSetModel. A picture cut; off by
+# default since 2026-12-08 (big near-reaching room models went dark); RE4_3DS_FARSUN=16000: on.
+--- a/src/game/trans_lit.cpp	2026-12-07 12:13:18.991689708 +0900
++++ b/src/game/trans_lit.cpp	2026-12-07 12:13:19.213303675 +0900
+@@ -40,7 +40,7 @@
+     }
+ 
+ static GXLightObj lightObjBlack;
+-Vec obj_pos; extern int re4_lit_deadpos; int re4LitDeadposInit();  /* port (patch 0342): the switch at the end of the file */
++Vec obj_pos; extern int re4_lit_deadpos; int re4LitDeadposInit(); extern int re4_far_sun; int re4FarSunInit();  /* port (patch 0342): the switch at the end of the file */
+ int obj_flag;
+ f32 obj_size;
+ const GXColor colZero = {0, 0, 0, 0};
+@@ -82,7 +82,7 @@
+     } else {
+         obj_flag = 1;
+     }
+-    mask = 0;
++    const int re4FarSun = pMod->kindid == 2 && (re4_far_sun < 0 ? re4FarSunInit() : re4_far_sun) > 0 && -(pG->Camera.v_mat[2][0] * obj_pos.x + pG->Camera.v_mat[2][1] * obj_pos.y + pG->Camera.v_mat[2][2] * obj_pos.z + pG->Camera.v_mat[2][3]) >= (f32) re4_far_sun; mask = 0;  /* port (patch 0403): a far room object - sun and ambient only */
+     amb.a = amb.b = amb.g = amb.r = 0;
+     for (i = 0; i < n; i++) {
+         cLight* l = list[i];
+@@ -94,7 +94,7 @@
+             lightSetLocalAmb(l, &amb);
+             continue;
+         }
+-        const int re4Par = l->Type == 5 && (re4_lit_deadpos < 0 ? re4LitDeadposInit() : re4_lit_deadpos); if (!re4Par) l->getPos(&p);  /* port (patch 0342): type 5 - lightSetParallel sets the position */
++        if (re4FarSun && l->Type != 5) continue;  /* port (patch 0403) */ const int re4Par = l->Type == 5 && (re4_lit_deadpos < 0 ? re4LitDeadposInit() : re4_lit_deadpos); if (!re4Par) l->getPos(&p);  /* port (patch 0342): type 5 - lightSetParallel sets the position */
+         mask |= 1 << i;
+         if (!re4Par) PSMTXMultVec(pG->Camera.v_mat, &p, &p);
+         if (!re4Par) GXInitLightPos(&lobj[i], p.x, p.y, p.z);
+@@ -615,3 +615,23 @@
+         re4ColSlot = -1;
+     }
+ }
++
++/* PORT (patch 0403, 2026-12-07): far room objects lit by the sun and the ambient only. A room object (kindid 2)
++ * whose position (obj_pos, the model's world position) lies RE4_3DS_FARSUN mm or farther along the camera's view axis
++ * leaves out its local lamps in LightSetModel: every light but type 5 (parallel, the sun); the local ambient (type 7)
++ * is still added before. Fewer light loops in the vertex shader (the GPU) and fewer light objects to load (the GX
++ * thread). A picture cut: far lamp pools on the ground go (the user: barely noticeable, 2026-12-07). Default 0 (off,
++ * 2026-12-08: big room models that reach up to the camera lost their lamps too); RE4_3DS_FARSUN=16000: on. */
++int re4_far_sun = -1;
++
++int re4FarSunInit()
++{
++    const char* v = getenv("RE4_3DS_FARSUN");
++    re4_far_sun = v && *v ? atoi(v) : 0;
++    if (re4_far_sun < 0) {
++        re4_far_sun = 0;
++    }
++    re4_log("far room light (patch 0403, RE4_3DS_FARSUN %d): %s", re4_far_sun,
++            re4_far_sun ? "room objects that far or farther - sun and ambient only" : "far-room filter off");
++    return re4_far_sun;
++}

@@ -402,4 +402,4 @@ PuebloCTR's own work ([overlay/](overlay), [patches/](patches), [tools/](tools),
 CubeEvil4 has its own licence; the game's code it reconstructs belongs to its owners. Third-party parts:
 [THIRD-PARTY.md](THIRD-PARTY.md).
 
-This project is not affiliated with or endorsed by Nintendo, 
+This project is not affiliated with or endorsed by Nintendo, Capcom or CRI Middleware.

@@ -636,7 +636,7 @@ index f10186dbe..ad2790703 100644
 +#define __gUnknown800030E3 (*(volatile unsigned char*) (unsigned long) (RE4_MEM1_BASE + 0x30E3u))
 +#define __gUnknown800030C0 ((volatile int*) (unsigned long) (RE4_MEM1_BASE + 0x30C0u))
 diff --git a/port/whole/include/re4_gx_fifo.h b/port/whole/include/re4_gx_fifo.h
-index 24be4c3df..9c18561cb 100644
+index 24be4c3df..28c19d8dd 100644
 --- a/port/whole/include/re4_gx_fifo.h
 +++ b/port/whole/include/re4_gx_fifo.h
 @@ -27,0 +28,106 @@ void re4_gx_put_f32(float v);
@@ -835,6 +835,9 @@ index 24be4c3df..9c18561cb 100644
 +#define re4_gx_put_cp(r, v) re4_gx_put_cp_inline((unsigned int) (r), (unsigned int) (v))
 +#define re4_gx_put_xf(h, w) re4_gx_put_xf_inline((unsigned int) (h), (w))
 +#endif
+@@ -39,0 +234,2 @@ unsigned int re4_gx_physical(const void* pointer);
++/* (stage348) Game memory rewritten from the disc: the decoder forgets the textures there (3DS; tag 'MEMW'). */
++void re4_gx_memory_written(const void* pointer, unsigned int bytes);
 diff --git a/port/whole/include/re4_ppc.h b/port/whole/include/re4_ppc.h
 index f561cbc2e..05fd6e484 100644
 --- a/port/whole/include/re4_ppc.h
@@ -5417,7 +5420,7 @@ index 8312783d3..ee48f7314 100644
 +}
 +
 diff --git a/port/whole/runtime/formats/formats.cpp b/port/whole/runtime/formats/formats.cpp
-index 1012d72f1..44186d57b 100644
+index 1012d72f1..1ee44629b 100644
 --- a/port/whole/runtime/formats/formats.cpp
 +++ b/port/whole/runtime/formats/formats.cpp
 @@ -22 +21,0 @@
@@ -5467,19 +5470,30 @@ index 1012d72f1..44186d57b 100644
 -
 -namespace {
 -
-@@ -768 +722,0 @@ extern "C" void re4_formats_part_loaded(const char* rawName, int nest, int index
+@@ -748,0 +704,2 @@ extern "C" int re4_formats_retail_order(void* data, unsigned size, const char* n
++extern "C" void re4_gx_memory_written(const void* pointer, unsigned int bytes);  // (stage348; gx_fifo.cpp)
++
+@@ -751,0 +709,5 @@ extern "C" void re4_formats_part_loaded(const char* rawName, int nest, int index
++    if (h->size && h->type == TRANS_MRAM) {  // (v3, Codex P3: not the sound banks' own memory)
++        // (stage348, issue #12) the part's bytes in memory anew (the files screen: each page's picture into one
++        // buffer): the GX decoder forgets the textures there; the conversion below is done before the next draw
++        re4_gx_memory_written((const void*) (uintptr_t) addr, h->size);
++    }
+@@ -768 +729,0 @@ extern "C" void re4_formats_part_loaded(const char* rawName, int nest, int index
 -        const long long t0 = re4_formats_now_ns();
-@@ -770 +723,0 @@ extern "C" void re4_formats_part_loaded(const char* rawName, int nest, int index
+@@ -770 +730,0 @@ extern "C" void re4_formats_part_loaded(const char* rawName, int nest, int index
 -        re4_formats_timed(label, (unsigned) h->size, re4_formats_now_ns() - t0, "convert");
-@@ -781,3 +733,0 @@ extern "C" void re4_formats_part_loaded(const char* rawName, int nest, int index
+@@ -781,3 +740,0 @@ extern "C" void re4_formats_part_loaded(const char* rawName, int nest, int index
 -            // a slow conversion stalls the game's thread (the user reports of a stutter in r101 with
 -            // evd/r101s21.evd, 30.10.2026): re4_formats_timed
 -            const long long t0 = re4_formats_now_ns();
-@@ -785 +734,0 @@ extern "C" void re4_formats_part_loaded(const char* rawName, int nest, int index
+@@ -785 +741,0 @@ extern "C" void re4_formats_part_loaded(const char* rawName, int nest, int index
 -            re4_formats_timed(label, (unsigned) h->size, re4_formats_now_ns() - t0, "convert");
-@@ -806 +754,0 @@ extern "C" void re4_formats_unpacked(void* dst, unsigned size)
+@@ -804,0 +761 @@ extern "C" void re4_formats_unpacked(void* dst, unsigned size)
++    re4_gx_memory_written(dst, size);  // (stage348)
+@@ -806 +762,0 @@ extern "C" void re4_formats_unpacked(void* dst, unsigned size)
 -    const long long t0 = re4_formats_now_ns();
-@@ -808 +755,0 @@ extern "C" void re4_formats_unpacked(void* dst, unsigned size)
+@@ -808 +763,0 @@ extern "C" void re4_formats_unpacked(void* dst, unsigned size)
 -    re4_formats_timed(label, size, re4_formats_now_ns() - t0, "convert");
 diff --git a/port/whole/runtime/formats/formats.h b/port/whole/runtime/formats/formats.h
 index 2d4debd84..966483122 100644
@@ -5611,7 +5625,7 @@ index 389f40ea3..f5baaba33 100644
 -            re4_log("gci: %s imported (%u blocks%s)", name, blocks, european ? ", European G4BP08 as G4BE08" : "");
 +            re4_log("gci: %s imported (%u blocks)", name, blocks);
 diff --git a/port/whole/runtime/gx_decode.cpp b/port/whole/runtime/gx_decode.cpp
-index aaeaf9674..3b41b6530 100644
+index aaeaf9674..306ec52c5 100644
 --- a/port/whole/runtime/gx_decode.cpp
 +++ b/port/whole/runtime/gx_decode.cpp
 @@ -30,0 +31,5 @@
@@ -5691,7 +5705,40 @@ index aaeaf9674..3b41b6530 100644
 +    }
 +    gTexMemoAt.erase(range.first, range.second);
 +}
-@@ -326,0 +388,136 @@ Chunk* chunk()
+@@ -309,0 +371,32 @@ bool gMapValid[8];
++// (stage348, issue #12) The memory [from, from + bytes) rewritten (the port's tag 'MEMW': a read from the disc): the
++// memo's entries over it forgotten, with their pairs in the index by address (an EFB copy's entry too: its marker
++// may be gone)
++u32 gMemoForgot;
++void texMemoForget(u32 from, u32 bytes)
++{
++    const u64 to = (u64) from + bytes;
++    u32 n = 0;
++    for (auto it = gTexMemo.begin(); it != gTexMemo.end();) {
++        const Bound& b = it->second;
++        const u64 end = (u64) b.address + (b.dataBytes ? b.dataBytes : 32);
++        if (b.address < to && end > from) {
++            const auto range = gTexMemoAt.equal_range(b.address);
++            for (auto at = range.first; at != range.second;) {
++                if (at->second == it->first) {
++                    at = gTexMemoAt.erase(at);
++                } else {
++                    ++at;
++                }
++            }
++            it = gTexMemo.erase(it);
++            n++;
++        } else {
++            ++it;
++        }
++    }
++    if (n) {
++        gTexturesDirty = true;
++        gMemoForgot += n;
++    }
++}
++
+@@ -326,0 +420,136 @@ Chunk* chunk()
 +#if defined(__3DS__)
 +const Re4GxDirect* gDirect;  // re4_gx_set_direct: the renderer of the 3DS (port/whole/3ds/gx_3ds.cpp)
 +u32 gDirectFrames;           // display copies handed to it
@@ -5828,17 +5875,17 @@ index aaeaf9674..3b41b6530 100644
 +    gOwnerChunks = 0;
 +}
 +
-@@ -427,0 +625 @@ bool beginLocked()
+@@ -427,0 +657 @@ bool beginLocked()
 +    gTexMemoAt.clear();  // (2026-12-05)
-@@ -543 +741 @@ void hintChunk()
+@@ -543 +773 @@ void hintChunk()
 -            re4cpu::KeepOffSlowCores(cores, sizeof(cores), re4cpu::kGameThread);
 +            re4cpu::KeepOffSlowCores(cores, sizeof(cores));
-@@ -604 +802 @@ re4cpu::ThreadUse gCoreUse;           // processor time of the core thread per c
+@@ -604 +834 @@ re4cpu::ThreadUse gCoreUse;           // processor time of the core thread per c
 -void chunkBoundary(u32 xfb, u32 width, u32 height)
 +__attribute__((noinline)) void chunkBoundary(u32 xfb, u32 width, u32 height)
-@@ -605,0 +804 @@ void chunkBoundary(u32 xfb, u32 width, u32 height)
+@@ -605,0 +836 @@ void chunkBoundary(u32 xfb, u32 width, u32 height)
 +    RE4_PROF_ZONE(RE4_PROF_GX_FRAME);
-@@ -606,0 +806,7 @@ void chunkBoundary(u32 xfb, u32 width, u32 height)
+@@ -606,0 +838,7 @@ void chunkBoundary(u32 xfb, u32 width, u32 height)
 +    ownerChunk();
 +#if defined(__3DS__)
 +    if (gDirect) {
@@ -5846,18 +5893,18 @@ index aaeaf9674..3b41b6530 100644
 +        gDirectFrames++;
 +    }
 +#endif
-@@ -648,3 +853,0 @@ void chunkBoundary(u32 xfb, u32 width, u32 height)
+@@ -648,3 +885,0 @@ void chunkBoundary(u32 xfb, u32 width, u32 height)
 -    // "Native": what this picture's first load of the camera's projection was; the next picture decides anew,
 -    // also while no chunk is recorded (no renderer, a dropped chunk: else a 4:3 load of long before would stay)
 -    const int wide = gWide.exchange(-1);
-@@ -660,6 +862,0 @@ void chunkBoundary(u32 xfb, u32 width, u32 height)
+@@ -660,6 +894,0 @@ void chunkBoundary(u32 xfb, u32 width, u32 height)
 -        if (gMovie.load()) {
 -            v.flags |= RE4_GX_CHUNK_MOVIE;
 -        }
 -        if (wide == 1) {
 -            v.flags |= RE4_GX_CHUNK_WIDE;
 -        }
-@@ -1138,0 +1336,32 @@ struct DrawArrays {
+@@ -1138,0 +1368,32 @@ struct DrawArrays {
 +// (patch 0352, RE4_SKIN_LAZY) The skinning jobs left after the picture run at the draws that read their vertices:
 +// gSkinNeedGen is the generation whose jobs may still run (the record after them names it, re4_gx_skin_lazy), ~0
 +// once they are all done. skinNeed before a draw reads its arrays.
@@ -5890,13 +5937,13 @@ index aaeaf9674..3b41b6530 100644
 +#else
 +inline void skinNeed(const DrawArrays&) {}
 +#endif
-@@ -1642,0 +1872,5 @@ bool addEntry(u32 vat, const Format& f, const DrawArrays& arrays, const u8* data
+@@ -1642,0 +1904,5 @@ bool addEntry(u32 vat, const Format& f, const DrawArrays& arrays, const u8* data
 +#if defined(__3DS__)
 +u32 gBigDrawPieces;  // (2026-11-18) draws over the renderer's stage cut into pieces (the log: since the last line)
 +u32 gBigGrids;       // (2026-11-18) of them square strip grids drawn from every RE4_3DS_BIGGRID-th line
 +#endif
 +
-@@ -1649,0 +1884,134 @@ void draw(u8 op, u32 count, const u8* data, bool be, bool stable)
+@@ -1649,0 +1916,134 @@ void draw(u8 op, u32 count, const u8* data, bool be, bool stable)
 +#if defined(__3DS__)
 +    if (gDirect && count) {
 +        // the vertices straight into the renderer's memory, the draw handed over at once
@@ -6031,9 +6078,9 @@ index aaeaf9674..3b41b6530 100644
 +        return;
 +    }
 +#endif
-@@ -1669,0 +2038 @@ void draw(u8 op, u32 count, const u8* data, bool be, bool stable)
+@@ -1669,0 +2070 @@ void draw(u8 op, u32 count, const u8* data, bool be, bool stable)
 +    skinNeed(arrays);  // (patch 0352)
-@@ -1800,0 +2170,51 @@ u32 gLoggedMissing;
+@@ -1800,0 +2202,51 @@ u32 gLoggedMissing;
 +#if !defined(__3DS__)
 +// RE4_TEXDUMP=DIR (stage 5.7a): each texture bound, once a run, to DIR/tex-<pid>.dump (re4_tex_dump.h): level 0 and
 +// the palette, for the 3DS's pack of PICA textures (port/whole/3ds/tools/texpak.cpp)
@@ -6085,7 +6132,7 @@ index aaeaf9674..3b41b6530 100644
 +}
 +#endif
 +
-@@ -1863,0 +2284,8 @@ void bindMap(u32 map)
+@@ -1863,0 +2316,8 @@ void bindMap(u32 map)
 +        if (texMemoAtMode()) {  // (2026-12-05)
 +            try {
 +                gTexMemoAt.emplace(bound.address, dkey);
@@ -6094,7 +6141,7 @@ index aaeaf9674..3b41b6530 100644
 +                gMemoAt = 0;
 +            }
 +        }
-@@ -1886,0 +2315,26 @@ void bindMap(u32 map)
+@@ -1886,0 +2347,26 @@ void bindMap(u32 map)
 +#if !defined(__3DS__)
 +    if (bound.key != 0 && !(bound.flags & RE4_GX_TEX_COPY) && bound.dataBytes) {
 +        dumpTexture(t, re4gx::memory(t.address, bound.dataBytes));
@@ -6121,30 +6168,30 @@ index aaeaf9674..3b41b6530 100644
 +        return;
 +    }
 +#endif
-@@ -1924,0 +2379,3 @@ void bindTextures()
+@@ -1924,0 +2411,3 @@ void bindTextures()
 +#if defined(__3DS__)
 +    PartTimer timer(kTimeTextures);
 +#endif
-@@ -1948,0 +2406,5 @@ void bindTextures()
+@@ -1948,0 +2438,5 @@ void bindTextures()
 +#if defined(__3DS__)
 +// Register writes per picture (re4_gx_kept_report): all and those that changed the state
 +u32 gStateBp, gStateBpChanged, gStateXf, gStateXfChanged, gStateXfWords, gStateCp;
 +#endif
 +
-@@ -1950,0 +2413,3 @@ void cpWrite(u8 reg, u32 value)
+@@ -1950,0 +2445,3 @@ void cpWrite(u8 reg, u32 value)
 +#if defined(__3DS__)
 +    gStateCp++;
 +#endif
-@@ -1951,0 +2417,2 @@ void cpWrite(u8 reg, u32 value)
+@@ -1951,0 +2449,2 @@ void cpWrite(u8 reg, u32 value)
 +    // (only on a change: the game writes VCD and the matrix indices for each model, mostly as they were; the formats
 +    // worked out again at each were ~1 us a list of the cache on bench7, stage 3.8)
-@@ -1953 +2420,4 @@ void cpWrite(u8 reg, u32 value)
+@@ -1953 +2452,4 @@ void cpWrite(u8 reg, u32 value)
 -        memset(gFormatValid, 0, sizeof(gFormatValid));  // every format reads these
 +        const u32 old = reg == 0x30 ? gGp.matIndexA : reg == 0x40 ? gGp.matIndexB : reg == 0x50 ? gGp.vcdLo : gGp.vcdHi;
 +        if (value != old) {
 +            memset(gFormatValid, 0, sizeof(gFormatValid));  // every format reads these
 +        }
-@@ -1955 +2425,10 @@ void cpWrite(u8 reg, u32 value)
+@@ -1955 +2457,10 @@ void cpWrite(u8 reg, u32 value)
 -        gFormatValid[reg & 7] = false;
 +        const u32 old = reg < 0x80 ? gGp.vatA[reg & 7] : reg < 0x90 ? gGp.vatB[reg & 7] : gGp.vatC[reg & 7];
 +        if (value != old) {
@@ -6156,17 +6203,17 @@ index aaeaf9674..3b41b6530 100644
 +    if (reg == 0x30 || reg == 0x40 || reg == 0x50 || reg == 0x60 || (reg >= 0x70 && reg < 0xA0)) {
 +        re4_gx_cp_shadow[reg] = value;
 +        re4_gx_cp_known[reg] = 1;
-@@ -1956,0 +2436 @@ void cpWrite(u8 reg, u32 value)
+@@ -1956,0 +2468 @@ void cpWrite(u8 reg, u32 value)
 +#endif
-@@ -1973,0 +2454,3 @@ void cpWrite(u8 reg, u32 value)
+@@ -1973,0 +2486,3 @@ void cpWrite(u8 reg, u32 value)
 +#if defined(__3DS__)
 +        gStaticArrays = false;
 +#endif
-@@ -1976,0 +2460,3 @@ void cpWrite(u8 reg, u32 value)
+@@ -1976,0 +2492,3 @@ void cpWrite(u8 reg, u32 value)
 +#if defined(__3DS__)
 +        gStaticArrays = false;
 +#endif
-@@ -2010,0 +2497,21 @@ void xfWrite(u32 address, const u8* data, u32 count, bool be)
+@@ -2010,0 +2529,21 @@ void xfWrite(u32 address, const u8* data, u32 count, bool be)
 +#if defined(__3DS__)
 +    gStateXf++;
 +    gStateXfWords += count;
@@ -6188,10 +6235,10 @@ index aaeaf9674..3b41b6530 100644
 +        }
 +    }
 +#endif
-@@ -2040 +2547 @@ void xfIndexed(u8 op, u32 word)
+@@ -2040 +2579 @@ void xfIndexed(u8 op, u32 word)
 -void tlutLoad()
 +__attribute__((noinline)) void tlutLoad()
-@@ -2071 +2578,62 @@ bool isAction(u8 reg)
+@@ -2071 +2610,62 @@ bool isAction(u8 reg)
 -void efbCopy(u32 control)
 +}  // namespace
 +
@@ -6255,7 +6302,7 @@ index aaeaf9674..3b41b6530 100644
 +namespace {
 +
 +__attribute__((noinline)) void efbCopy(u32 control)
-@@ -2084 +2652,7 @@ void efbCopy(u32 control)
+@@ -2084 +2684,7 @@ void efbCopy(u32 control)
 -    for (auto it = gTexMemo.begin(); it != gTexMemo.end();) {
 +    const int memoAt = texMemoAtMode();  // (2026-12-05)
 +    size_t memoLeft = 0;
@@ -6264,21 +6311,21 @@ index aaeaf9674..3b41b6530 100644
 +        memoLeft = gTexMemo.size();
 +    }
 +    for (auto it = gTexMemo.begin(); memoAt != 1 && it != gTexMemo.end();) {
-@@ -2090,0 +2665,4 @@ void efbCopy(u32 control)
+@@ -2090,0 +2697,4 @@ void efbCopy(u32 control)
 +    if (memoAt == 2 && gTexMemo.size() != memoLeft && gMemoAtMissed++ < 8) {  // (2026-12-05) the check
 +        re4_log("GX: the memo's index by address missed %u entries of 0x%08x (RE4_GX_MEMOAT=2)",
 +                (unsigned) (memoLeft - gTexMemo.size()), dest);
 +    }
-@@ -2110,0 +2689,4 @@ void bpWrite(u32 word)
+@@ -2110,0 +2721,4 @@ void bpWrite(u32 word)
 +#if defined(__3DS__)
 +        // while a mask waits no write may be dropped (the masked one acts on part of the word)
 +        re4_gx_shadow_masked(value != 0xFFFFFF);
 +#endif
-@@ -2112,0 +2695,3 @@ void bpWrite(u32 word)
+@@ -2112,0 +2727,3 @@ void bpWrite(u32 word)
 +#if defined(__3DS__)
 +    re4_gx_shadow_masked(false);
 +#endif
-@@ -2115,0 +2701,12 @@ void bpWrite(u32 word)
+@@ -2115,0 +2733,12 @@ void bpWrite(u32 word)
 +#if defined(__3DS__)
 +    {
 +        // the shadow: the same word again changes nothing, but for the registers that act on each
@@ -6291,7 +6338,7 @@ index aaeaf9674..3b41b6530 100644
 +        }
 +    }
 +#endif
-@@ -2116,0 +2714,11 @@ void bpWrite(u32 word)
+@@ -2116,0 +2746,11 @@ void bpWrite(u32 word)
 +#if defined(__3DS__)
 +    gStateBp++;
 +    // (the water's copy, BP 0x52 to re4_gx_water_addr: each write is a copy, the same word again too)
@@ -6303,38 +6350,34 @@ index aaeaf9674..3b41b6530 100644
 +        gDirect->bp(reg, now);
 +    }
 +#endif
-@@ -2153 +2761,2 @@ size_t command(const u8* p, size_t n, size_t* need, bool be, int depth);
+@@ -2153 +2793,2 @@ size_t command(const u8* p, size_t n, size_t* need, bool be, int depth);
 -void callDisplayList(u32 address, u32 size, int depth)
 +// The port's owner tag (command 0x02, or straight in: re4gx::directOwner)
 +void ownerCommand(const u32 owner[4])
-@@ -2155,3 +2764,4 @@ void callDisplayList(u32 address, u32 size, int depth)
+@@ -2155,9 +2796,2 @@ void callDisplayList(u32 address, u32 size, int depth)
 -    gStats.calls++;
 -    if (depth > 0) {
 -        return;  // the GP does not nest display lists
-+    ownerTag(owner[1], owner[2]);
-+#if defined(__3DS__)
-+    if (owner[0] == 0x5458524Eu) {  // 'TXRN' (R4)
-+        re4_gx_texrender_pass = owner[1] == 1;
-@@ -2159,6 +2769,2 @@ void callDisplayList(u32 address, u32 size, int depth)
+-    }
 -    const u8* list = re4gx::listMemory(address, size);
 -    if (!list) {
 -        if (gUnknownLogged++ < 8) {
 -            re4_log("GX: display list at 0x%08x (%u bytes) is not in memory", address, size);
 -        }
--        return;
-+    if (gDirect) {
-+        gDirect->owner(owner);
-@@ -2166,6 +2772,3 @@ void callDisplayList(u32 address, u32 size, int depth)
++    if (owner[0] == 0x4D454D57u) {  // 'MEMW' (stage348): not an owner, the draws' owner left as it was
++        texMemoForget(owner[1], owner[2]);
+@@ -2166,6 +2800,4 @@ void callDisplayList(u32 address, u32 size, int depth)
 -    gStats.dlBytes += size;
 -    gListBytes += size;
 -    bool be = true;
 -    auto host = gHostLists.find((uintptr_t) list);
 -    if (host != gHostLists.end() && host->second.size == size && hashBytes(list, size, 0) == host->second.hash) {
 -        be = false;
-+#endif
-+    if (chunk()) {
-+        emit(RE4_GX_OP_OWNER, owner, 4);
-@@ -2173,8 +2776,81 @@ void callDisplayList(u32 address, u32 size, int depth)
++    ownerTag(owner[1], owner[2]);
++#if defined(__3DS__)
++    if (owner[0] == 0x5458524Eu) {  // 'TXRN' (R4)
++        re4_gx_texrender_pass = owner[1] == 1;
+@@ -2173,8 +2805,6 @@ void callDisplayList(u32 address, u32 size, int depth)
 -    size_t at = 0;
 -    while (at < size) {
 -        size_t need = 0;
@@ -6343,8 +6386,16 @@ index aaeaf9674..3b41b6530 100644
 -            break;  // a command cut off at the end of the list
 -        }
 -        at += used;
-+}
-+
++    if (gDirect) {
++        gDirect->owner(owner);
++    }
++#endif
++    if (chunk()) {
++        emit(RE4_GX_OP_OWNER, owner, 4);
+@@ -2184,3 +2814,70 @@ void callDisplayList(u32 address, u32 size, int depth)
+-// One command at p (n bytes available): its length, or 0 when it is cut off
+-// (*need: the bytes it takes).
+-size_t command(const u8* p, size_t n, size_t* need, bool be, int depth)
 +#if defined(__3DS__)
 +// --- the display list cache of the 3DS (stage 3.3b) ------------------------------------------
 +//
@@ -6415,7 +6466,10 @@ index aaeaf9674..3b41b6530 100644
 +KeptFront gKeptFront[1u << kKeptFrontBits];
 +
 +inline KeptFront& keptFront(uintptr_t at)
-+{
+@@ -2188,3 +2885,8 @@ size_t command(const u8* p, size_t n, size_t* need, bool be, int depth)
+-    *need = 1;
+-    if (n == 0) {
+-        return 0;
 +    return gKeptFront[(u32) at * 0x9E3779B1u >> (32 - kKeptFrontBits)];
 +}
 +
@@ -6424,7 +6478,34 @@ index aaeaf9674..3b41b6530 100644
 +    KeptFront& fr = keptFront(at);
 +    if (fr.at == at) {
 +        fr.at = 0;
-@@ -2181,0 +2858,32 @@ void callDisplayList(u32 address, u32 size, int depth)
+@@ -2192,27 +2894,44 @@ size_t command(const u8* p, size_t n, size_t* need, bool be, int depth)
+-    u8 op = p[0];
+-    switch (op) {
+-    case 0x00:  // NOP
+-        return 1;
+-    case 0x08:  // CP register
+-        *need = 6;
+-        if (n < 6) {
+-            return 0;
+-        }
+-        gStats.commands++;
+-        cpWrite(p[1], rd32(p + 2, be));
+-        return 6;
+-    case 0x10: {  // XF registers / memory: (count - 1) << 16 | address, then the words
+-        *need = 5;
+-        if (n < 5) {
+-            return 0;
+-        }
+-        u32 head = rd32(p + 1, be);
+-        size_t count = (head >> 16) + 1;
+-        *need = 5 + 4 * count;
+-        if (n < *need) {
+-            return 0;
+-        }
+-        gStats.commands++;
+-        gStats.xf++;
+-        xfWrite(head & 0xFFFF, p + 5, (u32) count, be);
+-        return *need;
 +    gKept.erase(at);
 +}
 +u32 gKeptBytes;
@@ -6457,16 +6538,11 @@ index aaeaf9674..3b41b6530 100644
 +extern "C" {
 +int re4_gx_kept_one;           // (stage 227)
 +uint8_t re4_gx_kept_rgba[4];
-@@ -2184,3 +2892,2 @@ void callDisplayList(u32 address, u32 size, int depth)
--// One command at p (n bytes available): its length, or 0 when it is cut off
--// (*need: the bytes it takes).
--size_t command(const u8* p, size_t n, size_t* need, bool be, int depth)
++}
++
 +// (X, finding 15) by a call: inlined with the constant length the three were 1.3 KB of straight-line code in keptList
 +__attribute__((noinline)) u64 hashBytesCall(const u8* p, size_t n, u64 seed)
-@@ -2188,3 +2895,7 @@ size_t command(const u8* p, size_t n, size_t* need, bool be, int depth)
--    *need = 1;
--    if (n == 0) {
--        return 0;
++{
 +    return hashBytes(p, n, seed);
 +}
 +
@@ -6474,15 +6550,17 @@ index aaeaf9674..3b41b6530 100644
 +{
 +    if (size <= 192) {
 +        return hashBytesCall(list, size, size);
-@@ -2192,8 +2903,80 @@ size_t command(const u8* p, size_t n, size_t* need, bool be, int depth)
--    u8 op = p[0];
--    switch (op) {
--    case 0x00:  // NOP
--        return 1;
--    case 0x08:  // CP register
--        *need = 6;
--        if (n < 6) {
+@@ -2220,10 +2939,2124 @@ size_t command(const u8* p, size_t n, size_t* need, bool be, int depth)
+-    case 0x20:
+-    case 0x28:
+-    case 0x30:
+-    case 0x38:  // XF loads from the indexed arrays 12..15
+-        *need = 5;
+-        if (n < 5) {
 -            return 0;
+-        }
+-        gStats.commands++;
+-        xfIndexed(op, rd32(p + 1, be));
 +    u64 h = hashBytesCall(list, 64, size);
 +    h = hashBytesCall(list + (size / 2 & ~3u), 64, h);
 +    return hashBytesCall(list + size - 64, 64, h);
@@ -6563,14 +6641,7 @@ index aaeaf9674..3b41b6530 100644
 +    {
 +        for (int m = 0; m <= 128; m++) {
 +            k[m] = (u8) (m <= 64 ? 127 : 8128 / m);
-@@ -2201,7 +2984,46 @@ size_t command(const u8* p, size_t n, size_t* need, bool be, int depth)
--        gStats.commands++;
--        cpWrite(p[1], rd32(p + 2, be));
--        return 6;
--    case 0x10: {  // XF registers / memory: (count - 1) << 16 | address, then the words
--        *need = 5;
--        if (n < 5) {
--            return 0;
++        }
 +    }
 +};
 +const PackS8 kPackS8;
@@ -6617,12 +6688,7 @@ index aaeaf9674..3b41b6530 100644
 +        memcpy(out, full, 12);
 +        if (head == 16) {
 +            packNormal(full + 12, out + 12);
-@@ -2209,5 +3031,1980 @@ size_t command(const u8* p, size_t n, size_t* need, bool be, int depth)
--        u32 head = rd32(p + 1, be);
--        size_t count = (head >> 16) + 1;
--        *need = 5 + 4 * count;
--        if (n < *need) {
--            return 0;
++        }
 +        memcpy(out + head, full + head + cut, stride - head);
 +    }
 +}
@@ -8603,12 +8669,28 @@ index aaeaf9674..3b41b6530 100644
 +        *need = 5 + 4 * count;
 +        if (n < *need) {
 +            return 0;
-@@ -2245,3 +5042 @@ size_t command(const u8* p, size_t n, size_t* need, bool be, int depth)
++        }
++        gStats.commands++;
++        gStats.xf++;
++        xfWrite(head & 0xFFFF, p + 5, (u32) count, be);
++        return *need;
++    }
++    case 0x20:
++    case 0x28:
++    case 0x30:
++    case 0x38:  // XF loads from the indexed arrays 12..15
++        *need = 5;
++        if (n < 5) {
++            return 0;
++        }
++        gStats.commands++;
++        xfIndexed(op, rd32(p + 1, be));
+@@ -2245,3 +5078 @@ size_t command(const u8* p, size_t n, size_t* need, bool be, int depth)
 -        if (chunk()) {
 -            emit(RE4_GX_OP_OWNER, owner, 4);
 -        }
 +        ownerCommand(owner);
-@@ -2249,0 +5045,48 @@ size_t command(const u8* p, size_t n, size_t* need, bool be, int depth)
+@@ -2249,0 +5081,48 @@ size_t command(const u8* p, size_t n, size_t* need, bool be, int depth)
 +    case 0x04: {  // (patch 0339 v2) the port's sprite quads (gx_fifo.cpp re4_gx_put_quads): N, then 8 + 13 N words
 +        *need = 5;
 +        if (n < 5) {
@@ -8657,13 +8739,13 @@ index aaeaf9674..3b41b6530 100644
 +        gStaticArrays = rd32(p + 1, be) == 1;
 +#endif
 +        return 5;
-@@ -2275,0 +5119,3 @@ size_t command(const u8* p, size_t n, size_t* need, bool be, int depth)
+@@ -2275,0 +5155,3 @@ size_t command(const u8* p, size_t n, size_t* need, bool be, int depth)
 +#if defined(__3DS__)
 +        if (chunk() || gDirect) {
 +#else
-@@ -2276,0 +5123 @@ size_t command(const u8* p, size_t n, size_t* need, bool be, int depth)
+@@ -2276,0 +5159 @@ size_t command(const u8* p, size_t n, size_t* need, bool be, int depth)
 +#endif
-@@ -2297,0 +5145,40 @@ size_t gNeed = 1;
+@@ -2297,0 +5181,40 @@ size_t gNeed = 1;
 +#if defined(__3DS__)
 +// The vertex window (re4_gx_fifo.h, the 3DS): the room of a FIFO draw whose head is in the stream,
 +// written by the game's inline vertex writes. Anything else that touches the stream closes it
@@ -8704,12 +8786,12 @@ index aaeaf9674..3b41b6530 100644
 +}
 +#endif
 +
-@@ -2303,0 +5191,4 @@ void drain()
+@@ -2303,0 +5227,4 @@ void drain()
 +    RE4_PROF_SAMPLE(RE4_PROF_GX, 64);
 +#if defined(__3DS__)
 +    closeWindow();
 +#endif
-@@ -2315,0 +5207,21 @@ void drain()
+@@ -2315,0 +5243,21 @@ void drain()
 +#if defined(__3DS__)
 +        {
 +            int k = kStreamOther;
@@ -8731,7 +8813,7 @@ index aaeaf9674..3b41b6530 100644
 +            gStreamBytes[k] += (u32) used;
 +        }
 +#endif
-@@ -2324,0 +5237,79 @@ void drain()
+@@ -2324,0 +5273,79 @@ void drain()
 +#if defined(__3DS__)
 +    openWindow();
 +#endif
@@ -8811,17 +8893,17 @@ index aaeaf9674..3b41b6530 100644
 +{
 +    re4_gx_window = re4_gx_window_end = nullptr;  // the stream holds the whole draw
 +    drain();
-@@ -2325,0 +5317 @@ void drain()
+@@ -2325,0 +5353 @@ void drain()
 +#endif
-@@ -2328,0 +5321,3 @@ void feed(const uint8_t* bytes, size_t n)
+@@ -2328,0 +5357,3 @@ void feed(const uint8_t* bytes, size_t n)
 +#if defined(__3DS__)
 +    closeWindow();
 +#endif
-@@ -2330,0 +5326,3 @@ void feed(const uint8_t* bytes, size_t n)
+@@ -2330,0 +5362,3 @@ void feed(const uint8_t* bytes, size_t n)
 +#if defined(__3DS__)
 +    gFeeds++;
 +#endif
-@@ -2343,0 +5342,137 @@ extern "C" {
+@@ -2343,0 +5378,137 @@ extern "C" {
 +#if defined(__3DS__)
 +// (stage 41) the heads by the skinning jobs
 +int re4_gx_head_on;
@@ -8959,11 +9041,11 @@ index aaeaf9674..3b41b6530 100644
 +}
 +#endif
 +
-@@ -2350,0 +5486,3 @@ void re4_gx_mark(void)
+@@ -2350,0 +5522,3 @@ void re4_gx_mark(void)
 +#if defined(__3DS__)
 +    re4_gxq_sync();
 +#endif
-@@ -2364,19 +5501,0 @@ void re4_gx_still(int on)
+@@ -2364,19 +5537,0 @@ void re4_gx_still(int on)
 -void re4_gx_movie(int on)
 -{
 -    gMovie.store(on != 0);
@@ -8983,14 +9065,14 @@ index aaeaf9674..3b41b6530 100644
 -    return gWide.load();
 -}
 -
-@@ -2384,0 +5504,3 @@ void re4_gx_host_order_list(const void* list, unsigned int size)
+@@ -2384,0 +5540,3 @@ void re4_gx_host_order_list(const void* list, unsigned int size)
 +#if defined(__3DS__)
 +    re4_gxq_sync();
 +#endif
-@@ -2419 +5541 @@ void re4_core_gx_release(const Re4GxChunk* chunk)
+@@ -2419 +5577 @@ void re4_core_gx_release(const Re4GxChunk* chunk)
 -void re4_gx_vi_next(const void* fb)
 +static void viNext(uint32_t fb, uint32_t)
-@@ -2422 +5544,12 @@ void re4_gx_vi_next(const void* fb)
+@@ -2422 +5580,12 @@ void re4_gx_vi_next(const void* fb)
 -    gViNext = (u32) (uintptr_t) fb & 0x03FFFFE0;  // as BP 0x4B holds a copy destination
 +    gViNext = fb & 0x03FFFFE0;  // as BP 0x4B holds a copy destination
 +}
@@ -9004,10 +9086,10 @@ index aaeaf9674..3b41b6530 100644
 +    }
 +#endif
 +    viNext((uint32_t) (uintptr_t) fb, 0);
-@@ -2427 +5560 @@ void re4_gx_vi_next(const void* fb)
+@@ -2427 +5596 @@ void re4_gx_vi_next(const void* fb)
 -void re4_gx_vi_black(int black)
 +static void viBlack(uint32_t black, uint32_t)
-@@ -2432,0 +5566,11 @@ void re4_gx_vi_black(int black)
+@@ -2432,0 +5602,11 @@ void re4_gx_vi_black(int black)
 +void re4_gx_vi_black(int black)
 +{
 +#if defined(__3DS__)
@@ -9019,10 +9101,10 @@ index aaeaf9674..3b41b6530 100644
 +    viBlack(black != 0, 0);
 +}
 +
-@@ -2435 +5579 @@ void re4_gx_vi_black(int black)
+@@ -2435 +5615 @@ void re4_gx_vi_black(int black)
 -void re4_gx_vi_flush(void)
 +static void viFlush(uint32_t, uint32_t)
-@@ -2441,0 +5586,11 @@ void re4_gx_vi_flush(void)
+@@ -2441,0 +5622,11 @@ void re4_gx_vi_flush(void)
 +void re4_gx_vi_flush(void)
 +{
 +#if defined(__3DS__)
@@ -9034,32 +9116,32 @@ index aaeaf9674..3b41b6530 100644
 +    viFlush(0, 0);
 +}
 +
-@@ -2458,0 +5614,3 @@ void re4_gx_wait_jobs(void)
+@@ -2458,0 +5650,3 @@ void re4_gx_wait_jobs(void)
 +#if defined(__3DS__)
 +    re4_gxq_sync();
 +#endif
-@@ -2466,0 +5625,3 @@ int re4_gx_threads(int n)
+@@ -2466,0 +5661,3 @@ int re4_gx_threads(int n)
 +#if defined(__3DS__)
 +    re4_gxq_sync();
 +#endif
-@@ -2483,0 +5645,3 @@ void re4_gx_stats(unsigned out[11])
+@@ -2483,0 +5681,3 @@ void re4_gx_stats(unsigned out[11])
 +#if defined(__3DS__)
 +    re4_gxq_sync();
 +#endif
-@@ -2495,0 +5660,3 @@ void re4_gx_stats2(unsigned out[9])
+@@ -2495,0 +5696,3 @@ void re4_gx_stats2(unsigned out[9])
 +#if defined(__3DS__)
 +    re4_gxq_sync();
 +#endif
-@@ -2504,0 +5672,3 @@ unsigned re4_gx_bp(unsigned reg)
+@@ -2504,0 +5708,3 @@ unsigned re4_gx_bp(unsigned reg)
 +#if defined(__3DS__)
 +    re4_gxq_sync();
 +#endif
-@@ -2510,0 +5681,3 @@ unsigned re4_gx_xf(unsigned address)
+@@ -2510,0 +5717,3 @@ unsigned re4_gx_xf(unsigned address)
 +#if defined(__3DS__)
 +    re4_gxq_sync();
 +#endif
 diff --git a/port/whole/runtime/gx_fifo.cpp b/port/whole/runtime/gx_fifo.cpp
-index 81bf5376c..f92f9e943 100644
+index 81bf5376c..0ebc849fd 100644
 --- a/port/whole/runtime/gx_fifo.cpp
 +++ b/port/whole/runtime/gx_fifo.cpp
 @@ -18,0 +19 @@
@@ -9210,10 +9292,11 @@ index 81bf5376c..f92f9e943 100644
 @@ -218 +350 @@ void peToken(uint16_t token, bool interrupt)
 -        gPendingToken = true;
 +        __atomic_store_n(&gPendingToken, true, __ATOMIC_RELEASE);
-@@ -248,0 +381,22 @@ void re4_gx_put_owner(unsigned int object, unsigned int function, unsigned int t
+@@ -248,0 +381,23 @@ void re4_gx_put_owner(unsigned int object, unsigned int function, unsigned int t
 +#if defined(__3DS__)
 +    if (re4_gxq_on && linked()) {  // to the GX thread (3.5)
-+        if (re4_gxq_ownerdedup && object != 0x5458524Eu && object != 0x57415452u) {  // (B5; not 'TXRN', 'WATR')
++        if (re4_gxq_ownerdedup && object != 0x5458524Eu && object != 0x57415452u &&
++            object != 0x4D454D57u) {  // (B5; not 'TXRN', 'WATR', 'MEMW')
 +            if (re4_gxq_owner_pass > 0) {
 +                re4_gxq_owner_pass--;
 +            } else if (table == re4_gxq_owner_table) {
@@ -9233,7 +9316,7 @@ index 81bf5376c..f92f9e943 100644
 +        return;
 +    }
 +#endif
-@@ -255,0 +410,168 @@ void re4_gx_put_owner(unsigned int object, unsigned int function, unsigned int t
+@@ -255,0 +411,168 @@ void re4_gx_put_owner(unsigned int object, unsigned int function, unsigned int t
 +// A hint to the decoder (command 0x03 of the port, one word): 1 the vertex arrays set now are a
 +// model's file data (the display list cache of the 3DS, gx_decode.cpp keptList), 0 not.
 +void re4_gx_put_hint(unsigned int hint)
@@ -9402,7 +9485,7 @@ index 81bf5376c..f92f9e943 100644
 +    }
 +}
 +
-@@ -277,0 +600,17 @@ void re4_gx_put_f32(float v)
+@@ -277,0 +601,17 @@ void re4_gx_put_f32(float v)
 +#if defined(__3DS__)
 +// The vertex window (re4_gx_fifo.h; gx_decode.cpp openWindow): the draw's last byte written
 +unsigned char* re4_gx_window;
@@ -9420,19 +9503,40 @@ index 81bf5376c..f92f9e943 100644
 +}
 +#endif
 +
-@@ -299,0 +639,5 @@ unsigned int re4_gx_physical(const void* pointer)
+@@ -293,0 +634,20 @@ void* re4_gx_register_block(unsigned int paddr)
++// (stage348, issue #12) The game's memory rewritten from the disc (dvd.cpp: the files screen reads each page's
++// picture into one buffer): a port tag in the GX stream, 'MEMW' with the physical address and the bytes - the
++// decoder forgets what it knows of the textures there (gx_decode.cpp texMemoForget), in the stream's order. Only
++// the 3DS (its memo lasts; Linux clears it every chunk), only MEM1, only with the FIFO linked. RE4_GX_MEMWRITTEN=0:
++// none
++void re4_gx_memory_written(const void* pointer, unsigned int bytes)
++{
++#if defined(__3DS__)
++    static const int on = getenv("RE4_GX_MEMWRITTEN") ? atoi(getenv("RE4_GX_MEMWRITTEN")) : 1;
++    const uintptr_t p = (uintptr_t) pointer;
++    if (!on || !bytes || !linked() || p < RE4_MEM1_BASE || p - RE4_MEM1_BASE >= RE4_MEM1_SIZE) {
++        return;
++    }
++    re4_gx_put_owner(0x4D454D57u, (unsigned int) (p - RE4_MEM1_BASE), bytes, 0);  // 'MEMW'
++#else
++    (void) pointer;
++    (void) bytes;
++#endif
++}
++
+@@ -299,0 +660,5 @@ unsigned int re4_gx_physical(const void* pointer)
 +    // the game's static data first: on the 3DS the program image lies where physical
 +    // addresses of MEM1 do (0x00100000 on), and a pointer is what the callers pass
 +    if (p && p - re4_static_lo < re4_static_size) {
 +        return aliasOf(p);
 +    }
-@@ -300,0 +645,5 @@ unsigned int re4_gx_physical(const void* pointer)
+@@ -300,0 +666,5 @@ unsigned int re4_gx_physical(const void* pointer)
 +        static bool logged;
 +        if (p && !logged) {
 +            logged = true;
 +            re4_log("GX: 0x%08lx taken as a physical address already (re4_gx_physical)", (unsigned long) p);
 +        }
-@@ -340,28 +688,0 @@ const unsigned int kPeekGiveUp = 60;
+@@ -340,28 +709,0 @@ const unsigned int kPeekGiveUp = 60;
 -// How old the maps are that answer (pictures between the one that peeks and the map's; 0.98.5, the glows
 -// that flash through a wall or Leon's head for a picture: on the GameCube the game reads this picture's depth,
 -// here an earlier picture's, and an edge that moved since lets a glow through). Counted per peeking picture;
@@ -9461,9 +9565,9 @@ index 81bf5376c..f92f9e943 100644
 -    gPeekLastFar = gPeekFar;
 -    gPeekLastHidden = gPeekHidden;
 -}
-@@ -431 +751,0 @@ unsigned int re4_gx_efb_peek(unsigned short x, unsigned short y, int z)
+@@ -431 +772,0 @@ unsigned int re4_gx_efb_peek(unsigned short x, unsigned short y, int z)
 -    peekAgeNote(age);
-@@ -453,0 +774,32 @@ unsigned int re4_gx_efb_peek(unsigned short x, unsigned short y, int z)
+@@ -453,0 +795,32 @@ unsigned int re4_gx_efb_peek(unsigned short x, unsigned short y, int z)
 +// (patch 0388, 2026-11-28) The glows' / flares' / light shafts' HideCheck drain before GXPeekZ (GXPixModeSync +
 +// GXDrawDone): left out while no renderer hands a depth map over (the serial 0 - every peek answers "far" whatever was
 +// drawn, re4_gx_efb_peek), so the same answers without the wait. RE4_3DS_HIDEWAIT=1: waited for, as before.
@@ -9496,7 +9600,7 @@ index 81bf5376c..f92f9e943 100644
 +    return re4_hide_peek_fn ? re4_hide_peek_fn(x, y, nz, proj, prev, w, h) : -2;
 +}
 +
-@@ -460,9 +812,5 @@ void re4_gx_deliver_interrupts(void)
+@@ -460,9 +833,5 @@ void re4_gx_deliver_interrupts(void)
 -    re4gx::drain();
 -    if (gPendingToken) {
 -        gPendingToken = false;
@@ -9511,12 +9615,12 @@ index 81bf5376c..f92f9e943 100644
 +        re4_gxq_sync();  // the GX thread catches up (and raises what it met: peFinish, peToken)
 +    } else {
 +        re4gx::drain();
-@@ -469,0 +818,4 @@ void re4_gx_deliver_interrupts(void)
+@@ -469,0 +839,4 @@ void re4_gx_deliver_interrupts(void)
 +#else
 +    re4gx::drain();
 +#endif
 +    deliverPending();
-@@ -472,0 +825,21 @@ void re4_gx_deliver_interrupts(void)
+@@ -472,0 +846,21 @@ void re4_gx_deliver_interrupts(void)
 +// The game's own frame is a pipeline (trans.cpp Render: the OT the last frame's logic built; the
 +// logic next; main_sub.cpp Render_done: GXDrawDone), as on the GameCube, whose graphics processor
 +// drew during the logic: on the 3DS the GX thread does too (stage 3.5), and the game waits for it
